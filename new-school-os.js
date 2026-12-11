@@ -532,6 +532,7 @@ function getPersistableTimetableEntries() {
 
 function getAppStateSnapshot() {
   sanitizeStaffAttendanceRecords();
+  collapseCollectedPaymentKeys(collectedPayments);
   return {
     students,
     financeSessions,
@@ -1120,7 +1121,7 @@ function mergeCollectedPayments(remoteCollected = {}, localCollected = {}, delet
       merged[session][admissionNo] = mergePaymentList(liveRemotePayments, prepareLocalPayments(admissionNo, liveLocalPayments));
     });
   });
-  return merged;
+  return collapseCollectedPaymentKeys(merged);
 }
 
 function pruneDeletedCollectedPayments(targetCollected = collectedPayments, deletedMap = deletedPaymentReceipts) {
@@ -1770,6 +1771,7 @@ function applySavedState(saved = {}) {
     if (saved.collectedPayments && typeof saved.collectedPayments === "object") {
       Object.keys(collectedPayments).forEach(session => delete collectedPayments[session]);
       Object.assign(collectedPayments, saved.collectedPayments);
+      collapseCollectedPaymentKeys(collectedPayments);
     }
     if (saved.deletedPaymentReceipts && typeof saved.deletedPaymentReceipts === "object") {
       Object.keys(deletedPaymentReceipts).forEach(session => delete deletedPaymentReceipts[session]);
@@ -10415,21 +10417,81 @@ function setAdmissionMonthGroups(student = {}) {
   setCheckedMonths("othersMonths", student.othersMonths);
 }
 
+function rememberPaymentIdentity(payment = {}) {
+  const id = String(payment?.id || "").trim();
+  if (id) return `id:${id}`;
+  const receipt = String(payment?.receipt || "").trim().toLowerCase();
+  return receipt ? `receipt:${receipt}` : "";
+}
+
+function preferredCollectedPaymentKey(admissionNo = "", sessionPayments = {}, studentList = students) {
+  const normalized = normalizeAdmissionNo(admissionNo);
+  const roster = Array.isArray(studentList) ? studentList : [];
+  const student = roster.find(item => normalizeAdmissionNo(item?.admissionNo) === normalized);
+  const official = String(student?.admissionNo || "").trim();
+  if (official && (!normalized || normalizeAdmissionNo(official) === normalized)) return official;
+  const clean = Object.keys(sessionPayments || {}).find(key => normalizeAdmissionNo(key) === normalized && !/\s/.test(String(key)));
+  if (clean) return clean;
+  return String(admissionNo || "").trim().replace(/\s*\/\s*/g, "/").replace(/\s+/g, "") || String(admissionNo || "").trim();
+}
+
+function collapseCollectedPaymentKeys(collected = collectedPayments, studentList = students) {
+  if (!collected || typeof collected !== "object") return collected;
+  Object.values(collected).forEach(sessionPayments => {
+    if (!sessionPayments || typeof sessionPayments !== "object" || Array.isArray(sessionPayments)) return;
+    const groups = new Map();
+    Object.keys(sessionPayments).forEach(key => {
+      const norm = normalizeAdmissionNo(key) || String(key || "").trim();
+      if (!norm) return;
+      if (!groups.has(norm)) groups.set(norm, []);
+      groups.get(norm).push(key);
+    });
+    groups.forEach(groupKeys => {
+      const canonical = preferredCollectedPaymentKey(groupKeys[0], sessionPayments, studentList);
+      if (!canonical) return;
+      if (!Array.isArray(sessionPayments[canonical])) sessionPayments[canonical] = [];
+      const seen = new Set();
+      sessionPayments[canonical].forEach(payment => {
+        const identity = rememberPaymentIdentity(payment);
+        if (identity) seen.add(identity);
+      });
+      groupKeys.forEach(key => {
+        if (key === canonical) return;
+        (Array.isArray(sessionPayments[key]) ? sessionPayments[key] : []).forEach(payment => {
+          if (!payment || typeof payment !== "object") return;
+          const identity = rememberPaymentIdentity(payment);
+          if (identity && seen.has(identity)) return;
+          if (identity) seen.add(identity);
+          sessionPayments[canonical].push(payment);
+        });
+        delete sessionPayments[key];
+      });
+    });
+  });
+  return collected;
+}
+
 function getSessionPayments(admissionNo) {
   if (!collectedPayments[activeSession]) collectedPayments[activeSession] = {};
   const sessionPayments = collectedPayments[activeSession];
-  const requestedKey = String(admissionNo || "").trim();
-  const normalizedKey = normalizeAdmissionNo(requestedKey);
-  const serialKey = getAdmissionNoSerialPart(requestedKey);
-  const canonicalKey = [requestedKey, normalizedKey, serialKey]
-    .filter(Boolean)
-    .find(key => Array.isArray(sessionPayments[key]))
-    || Object.keys(sessionPayments).find(key => normalizeAdmissionNo(key) === normalizedKey)
-    || requestedKey;
-  if (!sessionPayments[canonicalKey]) sessionPayments[canonicalKey] = [];
-  [requestedKey, normalizedKey, serialKey].filter(Boolean).forEach(key => {
-    if (key === canonicalKey || !Array.isArray(sessionPayments[key]) || !arePaymentAdmissionKeysRelated(key, canonicalKey)) return;
-    sessionPayments[canonicalKey] = mergePaymentList(sessionPayments[canonicalKey], sessionPayments[key]);
+  const canonicalKey = preferredCollectedPaymentKey(admissionNo, sessionPayments);
+  if (!Array.isArray(sessionPayments[canonicalKey])) sessionPayments[canonicalKey] = [];
+  const normalizedKey = normalizeAdmissionNo(canonicalKey);
+  Object.keys(sessionPayments).forEach(key => {
+    if (key === canonicalKey) return;
+    if (normalizeAdmissionNo(key) !== normalizedKey && !arePaymentAdmissionKeysRelated(key, canonicalKey)) return;
+    const seen = new Set();
+    sessionPayments[canonicalKey].forEach(payment => {
+      const identity = rememberPaymentIdentity(payment);
+      if (identity) seen.add(identity);
+    });
+    (sessionPayments[key] || []).forEach(payment => {
+      if (!payment || typeof payment !== "object") return;
+      const identity = rememberPaymentIdentity(payment);
+      if (identity && seen.has(identity)) return;
+      if (identity) seen.add(identity);
+      sessionPayments[canonicalKey].push(payment);
+    });
     delete sessionPayments[key];
   });
   return sessionPayments[canonicalKey];
@@ -14420,6 +14482,7 @@ function getPaymentHealthRecords() {
 }
 
 function getSystemHealthReport() {
+  collapseCollectedPaymentKeys(collectedPayments);
   const issues = [];
   const setupIssues = getSecurityReadinessIssues();
   setupIssues.forEach(issue => addHealthIssue(issues, "Setup Pending", issue, "Core setup is not complete yet.", "info"));
@@ -15340,6 +15403,7 @@ function renderRolePermissionHealth() {
 }
 
 function getDuplicateReceiptGroups() {
+  collapseCollectedPaymentKeys(collectedPayments);
   const sessionPayments = collectedPayments[activeSession] || {};
   const groups = new Map();
   Object.entries(sessionPayments).forEach(([admissionNo, payments]) => {

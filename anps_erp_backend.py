@@ -1865,6 +1865,86 @@ def live_payment_list(payments, deleted_map, session, admission_no):
     ]
 
 
+def payment_admission_norm(value):
+    """Student identity for receipt owners. Matches the screen's normalizeAdmissionNo."""
+    clean = re.sub(r"\s*/\s*", "/", str(value or "").strip())
+    clean = re.sub(r"\s+", "", clean)
+    match = re.match(r"^(anps-adm/[^/]+/)(.+)$", clean, re.IGNORECASE)
+    if match:
+        serial = match.group(2).strip()
+        canonical_serial = str(int(serial)) if serial.isdigit() else serial.lower()
+        return f"{match.group(1).lower()}{canonical_serial}"
+    return clean.lower()
+
+
+def payment_keep_identity(payment):
+    if not isinstance(payment, dict):
+        return ""
+    payment_id = str(payment.get("id") or "").strip()
+    if payment_id:
+        return f"id:{payment_id}"
+    receipt = str(payment.get("receipt") or "").strip().lower()
+    return f"receipt:{receipt}" if receipt else ""
+
+
+def preferred_payment_admission_key(keys, students=None):
+    keys = [str(key) for key in (keys or []) if str(key or "").strip()]
+    if not keys:
+        return ""
+    normalized = payment_admission_norm(keys[0])
+    for student in students or []:
+        if not isinstance(student, dict):
+            continue
+        admission = str(student.get("admissionNo") or student.get("id") or student.get("admission_no") or "").strip()
+        if admission and payment_admission_norm(admission) == normalized:
+            return admission
+    for key in keys:
+        if not re.search(r"\s", key) and payment_admission_norm(key) == normalized:
+            return key
+    stripped = re.sub(r"\s+", "", re.sub(r"\s*/\s*", "/", keys[0].strip()))
+    return stripped or keys[0]
+
+
+def collapse_collected_payment_keys(collected, students=None):
+    """One owner key per student. Same payment id on another spacing of the admission stays put."""
+    if not isinstance(collected, dict):
+        return {} if collected is None else collected
+    students = students if isinstance(students, list) else []
+    for session_rows in collected.values():
+        if not isinstance(session_rows, dict):
+            continue
+        groups = {}
+        for key in list(session_rows.keys()):
+            norm = payment_admission_norm(key) or str(key or "").strip()
+            if norm:
+                groups.setdefault(norm, []).append(key)
+        for keys in groups.values():
+            canonical = preferred_payment_admission_key(keys, students)
+            if not canonical:
+                continue
+            if not isinstance(session_rows.get(canonical), list):
+                session_rows[canonical] = []
+            seen = set()
+            for payment in session_rows[canonical]:
+                identity = payment_keep_identity(payment)
+                if identity:
+                    seen.add(identity)
+            for key in keys:
+                if key == canonical:
+                    continue
+                for payment in session_rows.get(key) or []:
+                    if not isinstance(payment, dict):
+                        continue
+                    identity = payment_keep_identity(payment)
+                    if identity and identity in seen:
+                        continue
+                    if identity:
+                        seen.add(identity)
+                    session_rows[canonical].append(payment)
+                session_rows.pop(key, None)
+    return collected
+
+
 def merge_collected_payments(server_collected, incoming_collected, deleted_map=None):
     if not isinstance(server_collected, dict):
         server_collected = {}
@@ -1881,7 +1961,7 @@ def merge_collected_payments(server_collected, incoming_collected, deleted_map=N
                 live_payment_list(server_session.get(admission_no) or [], deleted_map, session, admission_no),
                 live_payment_list(incoming_session.get(admission_no) or [], deleted_map, session, admission_no),
             )
-    return merged
+    return collapse_collected_payment_keys(merged)
 
 
 def merge_primitive_lists(server_items, incoming_items):
@@ -3907,6 +3987,10 @@ def write_state(value):
         deleted = deleted_students_map(value.get("deletedStudents"))
         value["deletedStudents"] = deleted
         value["students"] = filter_deleted_students(value.get("students") or [], deleted)
+        value["collectedPayments"] = collapse_collected_payment_keys(
+            value.get("collectedPayments") or {},
+            value.get("students") or [],
+        )
     raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     with connect() as conn:
         previous_row = conn.execute("SELECT value FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
@@ -4087,16 +4171,14 @@ def append_office_fee_payment(admission_no, payment, session=None, replace_recei
             raise ValueError("Student not found in ERP data")
         canonical_admission = str(student.get("admissionNo") or student.get("id") or admission_no).strip()
         deleted_receipts = deleted_payment_receipt_map(state.get("deletedPaymentReceipts") or {})
-        state["collectedPayments"] = state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {}
-        state["collectedPayments"].setdefault(session_name, {})
-        existing_key = next(
-            (
-                key
-                for key in state["collectedPayments"][session_name].keys()
-                if normalize_admission_no(key) == normalize_admission_no(canonical_admission)
-            ),
-            canonical_admission,
+        state["collectedPayments"] = collapse_collected_payment_keys(
+            state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {},
+            state.get("students") or [],
         )
+        state["collectedPayments"].setdefault(session_name, {})
+        if not isinstance(state["collectedPayments"][session_name].get(canonical_admission), list):
+            state["collectedPayments"][session_name][canonical_admission] = []
+        existing_key = canonical_admission
         payments = live_payment_list(
             state["collectedPayments"][session_name].get(existing_key, []),
             deleted_receipts,
