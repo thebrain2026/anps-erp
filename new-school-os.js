@@ -14444,8 +14444,9 @@ function getSystemHealthReport() {
       addHealthIssue(issues, "Payment Integrity", "Payment without receipt number", `${admissionNo || "Unknown student"} has a payment with no receipt no.`, "danger");
       return;
     }
+    const owner = normalizeAdmissionNo(admissionNo) || String(admissionNo || "").trim();
     if (!receiptOwners.has(receipt)) receiptOwners.set(receipt, new Set());
-    receiptOwners.get(receipt).add(admissionNo);
+    receiptOwners.get(receipt).add(owner);
     const allocationsTotal = (payment.allocations || []).reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0);
     const paidSplit = Number(payment.bankAmount || 0) + Number(payment.cashAmount || 0);
     const savedAmount = Number(payment.amount || 0);
@@ -14877,8 +14878,9 @@ function getSmartDataEngineReport() {
       addSmartEngineIssue(issues, "Payment Safety", "Payment without receipt number", `${admissionNo || "Unknown student"} | ${feeHead || "Unknown fee head"}`, "danger", "Receipt number should be present before any reconciliation or delete action.");
     } else {
       receiptSet.add(receipt);
+      const owner = normalizeAdmissionNo(admissionNo) || String(admissionNo || "").trim() || "unknown";
       if (!receiptOwners.has(receipt)) receiptOwners.set(receipt, new Set());
-      receiptOwners.get(receipt).add(admissionNo || "unknown");
+      receiptOwners.get(receipt).add(owner);
     }
 
     if (isMonthlySmartFeeHead(feeHead) && !month) {
