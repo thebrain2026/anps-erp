@@ -4035,6 +4035,13 @@ function renderClassSectionReport() {
       </td>
     </tr>
   `).join("") || `<tr><td colspan="4">No class and section report available yet.</td></tr>`;
+  renderStudentReportTotalsRow("classSectionReportTotals", groups.length ? `
+    <tr class="report-totals-row">
+      <td colspan="2">Total</td>
+      <td>${total}</td>
+      <td></td>
+    </tr>
+  ` : "");
 }
 
 function getGenderCount(groupStudents, genderName) {
@@ -4049,14 +4056,25 @@ function formatGenderRatio(boys, girls) {
   return `${boys} : ${girls} (${boyPercent}% boys, ${girlPercent}% girls)`;
 }
 
+function renderStudentReportTotalsRow(totalsId, html) {
+  const totals = document.getElementById(totalsId);
+  if (totals) totals.innerHTML = html;
+}
+
 function renderStudentGenderRatioReport() {
   const rows = document.getElementById("studentGenderRatioRows");
   if (!rows) return;
   const groups = getClassSectionGroups();
+  let boysTotal = 0;
+  let girlsTotal = 0;
+  let studentTotal = 0;
   rows.innerHTML = groups.map(group => {
     const boys = getGenderCount(group.students, "male");
     const girls = getGenderCount(group.students, "female");
     const total = group.students.length;
+    boysTotal += boys;
+    girlsTotal += girls;
+    studentTotal += total;
     return `
       <tr>
         <td><strong>${escapeHtml(group.klass)}</strong></td>
@@ -4067,6 +4085,15 @@ function renderStudentGenderRatioReport() {
       </tr>
     `;
   }).join("") || `<tr><td colspan="5">No gender ratio report available yet.</td></tr>`;
+  renderStudentReportTotalsRow("studentGenderRatioTotals", groups.length ? `
+    <tr class="report-totals-row">
+      <td>Total</td>
+      <td>${boysTotal}</td>
+      <td>${girlsTotal}</td>
+      <td>${studentTotal}</td>
+      <td><span class="gender-ratio-chip">${escapeHtml(formatGenderRatio(boysTotal, girlsTotal))}</span></td>
+    </tr>
+  ` : "");
 }
 
 function getAssignedTeacherCountForClass(classSection) {
@@ -4085,9 +4112,13 @@ function renderStudentTeacherRatioReport() {
   const rows = document.getElementById("studentTeacherRatioRows");
   if (!rows) return;
   const groups = getClassSectionGroups();
+  let studentsTotal = 0;
+  let teachersTotal = 0;
   rows.innerHTML = groups.map(group => {
     const studentsCount = group.students.length;
     const teachersCount = getAssignedTeacherCountForClass(group.klass);
+    studentsTotal += studentsCount;
+    teachersTotal += teachersCount;
     return `
       <tr>
         <td><strong>${escapeHtml(group.klass)}</strong></td>
@@ -4097,6 +4128,14 @@ function renderStudentTeacherRatioReport() {
       </tr>
     `;
   }).join("") || `<tr><td colspan="4">No student teacher ratio report available yet.</td></tr>`;
+  renderStudentReportTotalsRow("studentTeacherRatioTotals", groups.length ? `
+    <tr class="report-totals-row">
+      <td>Total</td>
+      <td>${studentsTotal}</td>
+      <td>${teachersTotal}</td>
+      <td><span class="teacher-ratio-chip">${escapeHtml(formatStudentTeacherRatio(studentsTotal, teachersTotal))}</span></td>
+    </tr>
+  ` : "");
 }
 
 function getDailyCollectionReceiptKey(payment = {}) {

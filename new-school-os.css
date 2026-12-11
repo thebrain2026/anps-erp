@@ -3208,6 +3208,34 @@ th { color: var(--muted); font-size: .78rem; text-transform: uppercase; }
   color: #4f7118;
 }
 
+.class-section-report-table tfoot tr.report-totals-row td,
+.gender-ratio-report-table tfoot tr.report-totals-row td,
+.student-teacher-ratio-report-table tfoot tr.report-totals-row td {
+  background: #fff4cc;
+  color: #123456;
+  font-weight: 950;
+  border-top: 2px solid #174f81;
+}
+
+@media print {
+  .class-section-report-table tfoot,
+  .gender-ratio-report-table tfoot,
+  .student-teacher-ratio-report-table tfoot {
+    display: table-footer-group;
+  }
+
+  .class-section-report-table tfoot tr.report-totals-row td,
+  .gender-ratio-report-table tfoot tr.report-totals-row td,
+  .student-teacher-ratio-report-table tfoot tr.report-totals-row td {
+    background: #fff4cc !important;
+    color: #123456 !important;
+    font-weight: 950;
+    border-top: 2px solid #174f81;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
+
 .daily-collection-report-panel {
   overflow: hidden;
   border-color: #bfd8f1;
