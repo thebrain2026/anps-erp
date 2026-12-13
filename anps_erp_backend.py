@@ -2030,6 +2030,19 @@ EDITABLE_OBJECT_MERGE_RULES = {
     "teacherLeaves": ["id", "teacherId", "from", "to", "type"],
     "teacherAdvisories": ["id", "teacherId", "subject"],
     "homeworkDoubts": ["id", "homeworkId", "studentAdmissionNo"],
+    "classworkEntries": ["id"],
+    "teacherRatings": ["id"],
+}
+
+
+# A mobile edit must survive a stale full-state save that still has the old copy.
+_MOBILE_PATCH_NEWER_WINS = {
+    "homeworkDoubts",
+    "teacherAdvisories",
+    "classworkEntries",
+    "complaintRecords",
+    "teacherRatings",
+    "mobileAppActivity",
 }
 
 
@@ -2214,7 +2227,12 @@ def merge_state_without_losing_receipts(server_state, incoming_state):
         incoming_state.get("deletedTransportRecords"),
     )
     for key, fields in EDITABLE_OBJECT_MERGE_RULES.items():
-        merged[key] = merge_object_lists(server_state.get(key) or [], incoming_state.get(key) or [], fields)
+        server_items = server_state.get(key) or []
+        incoming_items = incoming_state.get(key) or []
+        if key in _MOBILE_PATCH_NEWER_WINS:
+            merged[key] = merge_object_lists_keep_newer(server_items, incoming_items, fields)
+        else:
+            merged[key] = merge_object_lists(server_items, incoming_items, fields)
     merged["staffMembers"] = filter_deleted_staff(merged.get("staffMembers"), merged["deletedStaff"])
     merged["rolePermissions"] = {
         **(server_state.get("rolePermissions") if isinstance(server_state.get("rolePermissions"), dict) else {}),
@@ -2391,6 +2409,36 @@ def merge_object_lists(server_items, incoming_items, key_fields):
         key = item_key(item)
         if key and key in index_by_key:
             merged[index_by_key[key]] = {**merged[index_by_key[key]], **item}
+            continue
+        index_by_key[key or f"row:{len(merged)}"] = len(merged)
+        merged.append(item)
+    return merged
+
+
+def merge_object_lists_keep_newer(server_items, incoming_items, key_fields):
+    """Union by id. When both sides have the row, the newer updatedAt wins."""
+    merged = []
+    index_by_key = {}
+
+    def item_key(item):
+        if not isinstance(item, dict):
+            return ""
+        for field in key_fields:
+            value = str(item.get(field) or "").strip().lower()
+            if value:
+                return f"{field}:{value}"
+        return ""
+
+    for item in [*(server_items or []), *(incoming_items or [])]:
+        if not isinstance(item, dict):
+            continue
+        key = item_key(item)
+        if key and key in index_by_key:
+            current = merged[index_by_key[key]]
+            if record_updated_time(item) >= record_updated_time(current):
+                merged[index_by_key[key]] = {**current, **item}
+            else:
+                merged[index_by_key[key]] = {**item, **current}
             continue
         index_by_key[key or f"row:{len(merged)}"] = len(merged)
         merged.append(item)
@@ -4183,6 +4231,11 @@ def merge_homework_entries(server_state, incoming_state):
     def item_id(item):
         return str((item or {}).get("id") or "").strip() if isinstance(item, dict) else ""
 
+    server_by_id = {}
+    for item in server_items:
+        ident = item_id(item)
+        if ident and ident not in server_by_id:
+            server_by_id[ident] = item
     seen = set()
     kept = []
     for item in incoming_items:
@@ -4193,6 +4246,9 @@ def merge_homework_entries(server_state, incoming_state):
             continue
         if ident and ident in seen:
             continue
+        server_item = server_by_id.get(ident) if ident else None
+        if server_item and record_updated_time(server_item) > record_updated_time(item):
+            item = server_item
         if ident:
             seen.add(ident)
         kept.append(item)
@@ -4468,6 +4524,705 @@ def mobile_workspace_state(state, user):
     slim["deletedPaymentReceipts"] = state.get("deletedPaymentReceipts") if isinstance(state.get("deletedPaymentReceipts"), dict) else {}
     slim["studentUserAccounts"] = []
     return slim
+
+
+_MOBILE_ENTRY_ROLES = {
+    "studentAbsenceRequests": {"student"},
+    "teacherRatings": {"student"},
+    "mobileAppActivity": {"student"},
+    "syllabusEntries": {"teacher"},
+    "marksheetEntries": {"teacher"},
+    "classworkEntries": {"teacher"},
+    "teacherNoticeRequests": {"teacher"},
+    "teacherLeaves": {"teacher"},
+    "teacherAdvisories": {"teacher"},
+    "homework": {"teacher"},
+    "homeworkDoubts": {"student", "teacher"},
+    "complaintRecords": {"student", "teacher"},
+}
+
+
+def _mobile_actor_role(user):
+    role = str((user or {}).get("role_name") or (user or {}).get("role") or "").strip().lower()
+    if role == "student":
+        return "student"
+    if role:
+        return "teacher"
+    return ""
+
+
+def _clip_text(value, limit):
+    return str(value or "").strip()[:limit]
+
+
+def _mobile_now_iso():
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Asia/Kolkata")).isoformat(timespec="seconds")
+    except Exception:
+        return datetime.now().isoformat(timespec="seconds")
+
+
+def _require_iso_date(value, label):
+    text = str(value or "").strip()
+    try:
+        parsed = datetime.strptime(text, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError(f"{label} is required") from None
+    if parsed.strftime("%Y-%m-%d") != text:
+        raise ValueError(f"{label} is required")
+    return text
+
+
+def _mobile_number(value, label, upper):
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{label} is required") from None
+    if number < 0 or number > upper:
+        raise ValueError(f"{label} is required")
+    return number
+
+
+def _entry_list(state, key):
+    records = state.get(key)
+    if not isinstance(records, list):
+        records = []
+        state[key] = records
+    return records
+
+
+def _find_entry(records, record_id, extra_field=""):
+    wanted = str(record_id or "").strip()
+    if not wanted:
+        return -1
+    for index, item in enumerate(records):
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("id") or "").strip() == wanted:
+            return index
+        if extra_field and str(item.get(extra_field) or "").strip() == wanted:
+            return index
+    return -1
+
+
+def _teacher_identity(state, user):
+    username = _clip_text(user.get("username"), 80)
+    full_name = _clip_text(user.get("full_name") or username, 120)
+    ids = {username.lower()} if username else set()
+    names = {full_name.lower()} if full_name else set()
+    staff_id = ""
+    staff_name = full_name
+    for account in state.get("userAccessAccounts") or []:
+        if not isinstance(account, dict):
+            continue
+        login = str(account.get("loginId") or account.get("username") or account.get("id") or "").strip().lower()
+        if not username or login != username.lower():
+            continue
+        staff_id = str(account.get("staffId") or "").strip()
+        account_name = str(account.get("staffName") or account.get("name") or "").strip()
+        if staff_id:
+            ids.add(staff_id.lower())
+        if account_name:
+            names.add(account_name.lower())
+            staff_name = account_name
+        break
+    if staff_id:
+        for staff in state.get("staffMembers") or state.get("staff") or []:
+            if not isinstance(staff, dict):
+                continue
+            current = str(staff.get("staffId") or staff.get("id") or "").strip().lower()
+            if current != staff_id.lower():
+                continue
+            person = str(staff.get("name") or staff.get("staffName") or "").strip()
+            if person:
+                names.add(person.lower())
+                staff_name = person
+            break
+    return {
+        "id": staff_id or username,
+        "loginId": username,
+        "name": staff_name or "Teacher",
+        "ids": ids,
+        "names": names,
+    }
+
+
+def _teacher_owns(item, identity):
+    if not isinstance(item, dict):
+        return False
+    teacher_id = str(item.get("teacherId") or "").strip().lower()
+    login = str(item.get("teacherLoginId") or "").strip().lower()
+    name = str(item.get("teacherName") or item.get("teacher") or item.get("createdBy") or "").strip().lower()
+    if teacher_id and teacher_id in identity["ids"]:
+        return True
+    if login and login in identity["ids"]:
+        return True
+    if name and name in identity["names"]:
+        return True
+    return False
+
+
+def _clean_leave_attachment(attachment):
+    if not attachment:
+        return None
+    if not isinstance(attachment, dict):
+        raise ValueError("Attachment could not be saved")
+    name = str(attachment.get("name") or "").strip()
+    url = str(attachment.get("url") or "")
+    lower_name = name.lower()
+    if not any(lower_name.endswith(ext) for ext in (".pdf", ".doc", ".docx", ".jpg", ".jpeg", ".png")):
+        raise ValueError("Only PDF, DOC, DOCX, JPG, or PNG attachment allowed")
+    try:
+        size = int(attachment.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size < 0 or size > 10 * 1024 * 1024 or len(url) > 14 * 1024 * 1024:
+        raise ValueError("Attachment must be within 10 MB")
+    if not url.startswith("data:"):
+        raise ValueError("Attachment could not be saved")
+    return {
+        "name": name[:180],
+        "type": str(attachment.get("type") or "application/octet-stream")[:120],
+        "size": size,
+        "url": url,
+        "createdAt": str(attachment.get("createdAt") or "")[:40],
+        "source": "teacher-leave",
+    }
+
+
+def _find_homework_for_doubt(state, payload):
+    homework_id = _clip_text(payload.get("homeworkId"), 160)
+    subject = _clip_text(payload.get("subject"), 120).lower()
+    due = _clip_text(payload.get("homeworkDue") or payload.get("due"), 40)
+    text = _clip_text(payload.get("homeworkText") or payload.get("text"), 400).lower()
+    for item in state.get("homework") or []:
+        if isinstance(item, dict) and homework_id and str(item.get("id") or "").strip() == homework_id:
+            return item
+    for item in state.get("homework") or []:
+        if not isinstance(item, dict):
+            continue
+        same_subject = subject and str(item.get("subject") or "").strip().lower() == subject
+        same_due = due and str(item.get("due") or "").strip() == due
+        same_text = text and _clip_text(item.get("text"), 400).lower() == text
+        if same_subject and same_due and same_text:
+            return item
+    return None
+
+
+def apply_mobile_entry(state, user, collection, mode, payload):
+    """Insert or update one mobile entry. Does not touch students or receipts."""
+    state = state if isinstance(state, dict) else {}
+    user = user if isinstance(user, dict) else {}
+    payload = payload if isinstance(payload, dict) else {}
+    collection = str(collection or "").strip()
+    mode = str(mode or "").strip().lower()
+    role = _mobile_actor_role(user)
+    allowed = _MOBILE_ENTRY_ROLES.get(collection)
+    if not role or not allowed or role not in allowed:
+        raise ValueError("This entry cannot be saved")
+    now = _mobile_now_iso()
+    if role == "student":
+        student = mobile_student_for_user(state, user.get("username"))
+        if not student and collection != "mobileAppActivity":
+            raise ValueError("Student not found")
+    else:
+        student = {}
+    admission = str((student or {}).get("admissionNo") or (student or {}).get("id") or "").strip()
+    student_name = str((student or {}).get("name") or (student or {}).get("studentName") or "Student").strip()
+    class_name = student_class_label(student) if student else ""
+    identity = _teacher_identity(state, user) if role == "teacher" else {}
+
+    if collection == "studentAbsenceRequests" and mode == "create":
+        entry = {
+            "id": f"absence-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "studentId": admission,
+            "admissionNo": admission,
+            "studentName": student_name,
+            "className": class_name,
+            "absenceDate": _require_iso_date(payload.get("absenceDate"), "Absence date"),
+            "reason": _clip_text(payload.get("reason"), 120) or "Absent",
+            "note": _clip_text(payload.get("note"), 2000),
+            "source": "Student App",
+            "status": "Intimated",
+        }
+        if not entry["note"]:
+            raise ValueError("Write the note first")
+        _entry_list(state, collection).insert(0, entry)
+        return entry
+
+    if collection == "teacherRatings" and mode == "create":
+        teacher_id = _clip_text(payload.get("teacherId"), 80)
+        if not teacher_id:
+            raise ValueError("Choose a teacher")
+        try:
+            rating = int(payload.get("rating") or 0)
+        except (TypeError, ValueError):
+            rating = 0
+        if rating < 1 or rating > 5:
+            raise ValueError("Choose a rating")
+        entry = {
+            "id": f"rating-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "teacherId": teacher_id,
+            "studentId": admission,
+            "studentName": student_name,
+            "rating": rating,
+            "comment": _clip_text(payload.get("comment"), 1000),
+            "date": now[:10],
+            "anonymousKey": f"anon-{int(datetime.now().timestamp() * 1000)}",
+            "source": "Student App",
+        }
+        _entry_list(state, collection).insert(0, entry)
+        return entry
+
+    if collection == "mobileAppActivity" and mode == "touch":
+        try:
+            additional = int(payload.get("additionalSeconds") or 0)
+        except (TypeError, ValueError):
+            additional = 0
+        additional = max(0, min(additional, 7200))
+        status = _clip_text(payload.get("status"), 20) or "Active"
+        if status not in {"Active", "Closed", "Inactive"}:
+            status = "Active"
+        login = _clip_text(user.get("username"), 80).lower()
+        records = _entry_list(state, collection)
+        index = -1
+        for item_index, item in enumerate(records):
+            if not isinstance(item, dict):
+                continue
+            same_login = str(item.get("loginId") or "").strip().lower() == login
+            same_admission = admission and normalize_admission_no(item.get("admissionNo")) == normalize_admission_no(admission)
+            if same_login or same_admission:
+                index = item_index
+                break
+        previous = records[index] if index >= 0 else {}
+        new_session = bool(payload.get("newSession")) and status == "Active" and not previous.get("currentSessionStartedAt")
+        started = _clip_text(payload.get("startedAt"), 40) or now
+        entry = {
+            "loginId": login,
+            "admissionNo": admission or str(previous.get("admissionNo") or ""),
+            "studentName": student_name if student else str(previous.get("studentName") or ""),
+            "klass": class_name or str(previous.get("klass") or ""),
+            "role": "Student",
+            "firstOpenedAt": previous.get("firstOpenedAt") or now,
+            "lastOpenedAt": now if new_session else (previous.get("lastOpenedAt") or now),
+            "currentSessionStartedAt": started if status == "Active" else "",
+            "lastSeenAt": now,
+            "totalSeconds": max(0, int(previous.get("totalSeconds") or 0)) + additional,
+            "sessionCount": max(0, int(previous.get("sessionCount") or 0)) + (1 if new_session else 0),
+            "status": status,
+            "updatedAt": now,
+        }
+        if index >= 0:
+            records[index] = entry
+        else:
+            records.insert(0, entry)
+        return entry
+
+    if collection == "homeworkDoubts" and mode == "create" and role == "student":
+        message = _clip_text(payload.get("message"), 2000)
+        if not message:
+            raise ValueError("Write your homework doubt first.")
+        homework = _find_homework_for_doubt(state, payload)
+        if not homework:
+            raise ValueError("Homework record not found.")
+        homework_key = str(homework.get("id") or payload.get("homeworkId") or "").strip()
+        records = _entry_list(state, collection)
+        index = -1
+        for item_index, item in enumerate(records):
+            if not isinstance(item, dict):
+                continue
+            same_homework = str(item.get("homeworkId") or "").strip() == homework_key
+            same_student = normalize_admission_no(item.get("studentAdmissionNo") or item.get("studentId")) == normalize_admission_no(admission)
+            if same_homework and same_student:
+                index = item_index
+                break
+        previous = records[index] if index >= 0 else {}
+        entry = {
+            "id": previous.get("id") or f"HD-{int(datetime.now().timestamp() * 1000)}",
+            "homeworkId": homework_key,
+            "subject": _clip_text(homework.get("subject"), 120) or "Homework",
+            "homeworkText": _clip_text(homework.get("text"), 4000),
+            "homeworkDue": _clip_text(homework.get("due"), 40),
+            "className": _clip_text(homework.get("className"), 80) or class_name,
+            "section": _clip_text((student or {}).get("sectionName") or (student or {}).get("section"), 40),
+            "studentId": admission,
+            "studentAdmissionNo": admission,
+            "studentName": student_name,
+            "teacherId": _clip_text(homework.get("teacherId"), 80),
+            "teacherLoginId": _clip_text(homework.get("teacherLoginId"), 80),
+            "teacherName": _clip_text(homework.get("teacherName"), 120) or "Teacher",
+            "message": message,
+            "replies": previous.get("replies") if isinstance(previous.get("replies"), list) else [],
+            "status": "Open",
+            "createdAt": previous.get("createdAt") or now,
+            "updatedAt": now,
+            "source": "Student App",
+        }
+        if index >= 0:
+            records[index] = entry
+        else:
+            records.insert(0, entry)
+        return entry
+
+    if collection == "homeworkDoubts" and mode == "reply" and role == "teacher":
+        message = _clip_text(payload.get("message"), 2000)
+        if not message:
+            raise ValueError("Write a reply first.")
+        records = _entry_list(state, collection)
+        index = _find_entry(records, payload.get("id") or payload.get("doubtId"))
+        if index < 0:
+            raise ValueError("Homework doubt not found.")
+        current = records[index]
+        if not _teacher_owns(current, identity):
+            raise ValueError("You can reply only to your own homework.")
+        replies = list(current.get("replies") or []) if isinstance(current.get("replies"), list) else []
+        replies.append({
+            "id": f"HDR-{int(datetime.now().timestamp() * 1000)}",
+            "teacherId": identity["id"],
+            "teacherName": identity["name"],
+            "message": message,
+            "createdAt": now,
+        })
+        entry = {**current, "replies": replies, "status": "Replied", "updatedAt": now}
+        records[index] = entry
+        return entry
+
+    if collection == "complaintRecords" and mode == "satisfy" and role == "student":
+        records = _entry_list(state, collection)
+        index = _find_entry(records, payload.get("id"), "complaintNo")
+        if index < 0:
+            raise ValueError("Complaint not found")
+        current = records[index]
+        owner = normalize_admission_no(current.get("studentId") or current.get("admissionNo"))
+        if not admission or owner != normalize_admission_no(admission):
+            raise ValueError("Complaint not found")
+        entry = {
+            **current,
+            "status": "Closed",
+            "reviewStatus": "Closed",
+            "satisfactionStatus": "Satisfied",
+            "guardianSatisfied": True,
+            "satisfiedAt": now,
+            "updatedAt": now,
+        }
+        records[index] = entry
+        return entry
+
+    if collection == "complaintRecords" and mode == "create" and role == "teacher":
+        student_id = _clip_text(payload.get("studentId"), 80)
+        note = _clip_text(payload.get("note") or payload.get("details"), 2000)
+        topic = _clip_text(payload.get("type") or payload.get("category"), 120)
+        if not student_id or not note or not topic:
+            raise ValueError("Student, type and note are required")
+        target = find_student_by_admission(state, student_id) or {}
+        if not target:
+            raise ValueError("Student not found")
+        target_admission = str(target.get("admissionNo") or target.get("id") or student_id).strip()
+        target_name = str(target.get("name") or payload.get("studentName") or "Student").strip()
+        target_class = student_class_label(target)
+        entry = {
+            "id": f"complaintRecords-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "teacherId": identity["id"],
+            "teacherLoginId": identity["loginId"],
+            "teacherName": identity["name"],
+            "studentId": target_admission,
+            "studentName": target_name,
+            "className": target_class,
+            "classSection": target_class,
+            "type": topic,
+            "note": note,
+            "date": now[:10],
+            "forType": "Student",
+            "personName": target_name,
+            "category": topic,
+            "priority": "Normal",
+            "details": note,
+            "receivedBy": identity["name"],
+            "source": "Teacher App",
+            "status": "Open",
+        }
+        _entry_list(state, collection).insert(0, entry)
+        return entry
+
+    if collection == "syllabusEntries" and mode == "create":
+        class_label = _clip_text(payload.get("className"), 80)
+        subject = _clip_text(payload.get("subject"), 120)
+        topic = _clip_text(payload.get("topic"), 500)
+        if not class_label or not subject or not topic:
+            raise ValueError("Class, subject and topic are required")
+        entry = {
+            "id": f"syllabusEntries-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "teacherId": identity["id"],
+            "teacherLoginId": identity["loginId"],
+            "teacherName": identity["name"],
+            "className": class_label,
+            "subject": subject,
+            "topic": topic,
+            "progress": _clip_text(payload.get("progress"), 40),
+            "source": "Teacher App",
+        }
+        _entry_list(state, collection).insert(0, entry)
+        return entry
+
+    if collection == "marksheetEntries" and mode == "create":
+        student_id = _clip_text(payload.get("studentId") or payload.get("studentAdmissionNo"), 80)
+        subject = _clip_text(payload.get("subject"), 120)
+        exam = _clip_text(payload.get("exam"), 120)
+        class_label = _clip_text(payload.get("className"), 80)
+        if not student_id or not subject or not exam:
+            raise ValueError("Student, exam and subject are required")
+        total = _mobile_number(payload.get("total") if payload.get("total") is not None else payload.get("marks"), "Marks", 1000)
+        max_total = _mobile_number(payload.get("maxTotal") if payload.get("maxTotal") is not None else payload.get("maxMarks"), "Maximum marks", 1000)
+        if max_total <= 0:
+            raise ValueError("Maximum marks are required")
+        entry = {
+            "id": f"marksheetEntries-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "teacherId": identity["id"],
+            "teacherLoginId": identity["loginId"],
+            "teacherName": identity["name"],
+            "studentId": student_id,
+            "studentAdmissionNo": student_id,
+            "studentName": _clip_text(payload.get("studentName"), 120),
+            "className": class_label,
+            "exam": exam,
+            "subject": subject,
+            "marks": total,
+            "maxMarks": max_total,
+            "total": total,
+            "maxTotal": max_total,
+            "percentage": _clip_text(payload.get("percentage"), 20),
+            "grade": _clip_text(payload.get("grade"), 20),
+            "status": "Review",
+            "source": "Teacher App",
+            "subjects": payload.get("subjects") if isinstance(payload.get("subjects"), list) else [],
+        }
+        entry["subjects"] = [
+            {
+                "subject": _clip_text(item.get("subject"), 120),
+                "marks": _mobile_number(item.get("marks"), "Marks", 1000),
+                "max": _mobile_number(item.get("max"), "Maximum marks", 1000),
+                "grade": _clip_text(item.get("grade"), 20),
+            }
+            for item in entry["subjects"][:12]
+            if isinstance(item, dict)
+        ]
+        _entry_list(state, collection).insert(0, entry)
+        return entry
+
+    if collection == "classworkEntries" and mode in {"create", "update"}:
+        class_label = _clip_text(payload.get("className"), 80)
+        subject = _clip_text(payload.get("subject"), 120)
+        text = _clip_text(payload.get("text"), 4000)
+        if not class_label or not subject or not text:
+            raise ValueError("Class, subject and classwork are required")
+        work_date = _require_iso_date(payload.get("date"), "Date") if payload.get("date") else now[:10]
+        records = _entry_list(state, collection)
+        if mode == "update":
+            index = _find_entry(records, payload.get("id"))
+            if index < 0:
+                raise ValueError("Saved entry was not found.")
+            current = records[index]
+            if not _teacher_owns(current, identity):
+                raise ValueError("You can edit only your own entry.")
+            entry = {
+                **current,
+                "className": class_label,
+                "subject": subject,
+                "text": text,
+                "date": work_date,
+                "updatedAt": now,
+            }
+            records[index] = entry
+            return entry
+        entry = {
+            "id": f"classworkEntries-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "teacherId": identity["id"],
+            "teacherLoginId": identity["loginId"],
+            "teacherName": identity["name"],
+            "className": class_label,
+            "subject": subject,
+            "text": text,
+            "date": work_date,
+            "source": "Teacher App",
+        }
+        records.insert(0, entry)
+        return entry
+
+    if collection == "homework" and mode == "update":
+        records = _entry_list(state, collection)
+        index = _find_entry(records, payload.get("id"))
+        if index < 0:
+            raise ValueError("Saved entry was not found.")
+        current = records[index]
+        if not _teacher_owns(current, identity):
+            raise ValueError("You can edit only your own entry.")
+        text = _clip_text(payload.get("text"), 4000)
+        class_label = _clip_text(payload.get("className"), 80)
+        subject = _clip_text(payload.get("subject"), 120)
+        due = _require_iso_date(payload.get("due"), "Due date")
+        if not class_label or not subject or not text:
+            raise ValueError("Class, subject, homework and due date required")
+        entry = {
+            **current,
+            "className": class_label,
+            "subject": subject,
+            "text": text,
+            "due": due,
+            "teacherId": current.get("teacherId") or identity["id"],
+            "teacherLoginId": current.get("teacherLoginId") or identity["loginId"],
+            "teacherName": current.get("teacherName") or identity["name"],
+            "updatedAt": now,
+        }
+        if payload.get("attachment"):
+            entry["attachment"] = clean_mobile_homework_attachment(payload.get("attachment"))
+        records[index] = entry
+        return entry
+
+    if collection == "teacherNoticeRequests" and mode == "create":
+        class_label = _clip_text(payload.get("className"), 80)
+        title = _clip_text(payload.get("title"), 180)
+        message = _clip_text(payload.get("message"), 4000)
+        if not class_label or not title or not message:
+            raise ValueError("Class, title and message are required")
+        entry = {
+            "id": f"teacherNoticeRequests-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "teacherId": identity["id"],
+            "teacherLoginId": identity["loginId"],
+            "teacherName": identity["name"],
+            "className": class_label,
+            "title": title,
+            "message": message,
+            "priority": _clip_text(payload.get("priority"), 40) or "Normal",
+            "status": "Pending",
+            "createdDate": now[:10],
+            "source": "Teacher App",
+        }
+        _entry_list(state, collection).insert(0, entry)
+        return entry
+
+    if collection == "teacherLeaves" and mode == "create":
+        start = _require_iso_date(payload.get("from"), "From date")
+        end = _require_iso_date(payload.get("to"), "To date")
+        leave_type = _clip_text(payload.get("type"), 80)
+        reason = _clip_text(payload.get("reason"), 2000)
+        if not leave_type or not reason:
+            raise ValueError("Leave type and reason are required")
+        entry = {
+            "id": f"teacherLeaves-{int(datetime.now().timestamp() * 1000)}",
+            "createdAt": now,
+            "updatedAt": now,
+            "teacherId": identity["id"],
+            "teacherLoginId": identity["loginId"],
+            "teacherName": identity["name"],
+            "from": start,
+            "to": end,
+            "type": leave_type,
+            "reason": reason,
+            "status": "Pending",
+            "source": "Teacher App",
+        }
+        attachment = _clean_leave_attachment(payload.get("attachment"))
+        if attachment:
+            entry["attachment"] = attachment
+        _entry_list(state, collection).insert(0, entry)
+        return entry
+
+    if collection == "teacherAdvisories" and mode == "explain":
+        explanation = _clip_text(payload.get("explanation"), 4000)
+        if not explanation:
+            raise ValueError("Explanation is required.")
+        records = _entry_list(state, collection)
+        index = _find_entry(records, payload.get("id"))
+        if index < 0:
+            raise ValueError("Teacher advisory not found.")
+        current = records[index]
+        if not _teacher_owns(current, identity):
+            raise ValueError("Teacher advisory not found.")
+        entry = {
+            **current,
+            "explanation": explanation,
+            "explainedAt": now,
+            "status": "Explained",
+            "updatedAt": now,
+        }
+        records[index] = entry
+        return entry
+
+    raise ValueError("This entry cannot be saved")
+
+
+@serialized_state_io
+def save_mobile_entry(user, collection, mode, entry):
+    """Save one mobile entry into app state. Does not rewrite students or receipts."""
+    with connect() as conn:
+        row = conn.execute("SELECT value, updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+        state = json.loads(row["value"]) if row else {}
+        if not isinstance(state, dict):
+            state = {}
+        saved = apply_mobile_entry(state, user, collection, mode, entry)
+        if str(collection or "") == "complaintRecords" and isinstance(saved, dict):
+            upsert_json_row(
+                conn,
+                "complaints",
+                ["id"],
+                saved,
+                {
+                    "id": saved.get("id") or "",
+                    "complaint_date": saved.get("date") or "",
+                    "for_type": saved.get("forType") or "",
+                    "person_name": saved.get("personName") or saved.get("studentName") or "",
+                    "category": saved.get("category") or saved.get("type") or "",
+                    "priority": saved.get("priority") or "Normal",
+                    "status": saved.get("status") or "",
+                    "source": saved.get("source") or "",
+                    "raw_json": json.dumps(saved, ensure_ascii=False),
+                },
+            )
+        raw = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT INTO app_state (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (STATE_KEY, raw),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_events (actor, action, entity_type, entity_id, details)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                str(user.get("username") or "mobile"),
+                "MobileEntry",
+                str(collection or "")[:40],
+                str((saved or {}).get("id") or (saved or {}).get("loginId") or "")[:80],
+                f"{collection} {mode}"[:180],
+            ),
+        )
+        state_row = conn.execute("SELECT updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+    return {
+        "ok": True,
+        "updated_at": state_row["updated_at"] if state_row else None,
+        "entry": saved,
+    }
 
 
 def table_rows(table, limit=500):
@@ -5866,6 +6621,8 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
             return self.academic_complaint_request()
         if path == "/api/mobile/homework":
             return self.mobile_homework_request()
+        if path == "/api/mobile/entry":
+            return self.mobile_entry_request()
         if path == "/api/fees/collect":
             return self.office_fee_collect_request()
         if path == "/api/notifications/notice":
@@ -5982,6 +6739,29 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
                 payload.get("type") or payload.get("category") or "",
                 payload.get("note") or payload.get("details") or "",
                 payload.get("teacherId") or "",
+            )
+            self.json_response(result)
+        except Exception as exc:
+            self.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    def mobile_entry_request(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > MAX_BODY:
+            self.send_error(413, "Request body too large")
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("Entry is required")
+            token = self.headers.get("Authorization", "").replace("Bearer ", "", 1).strip()
+            user = get_session_user(token) or {}
+            if not user.get("username"):
+                raise ValueError("Login required")
+            result = save_mobile_entry(
+                user,
+                payload.get("collection") or "",
+                payload.get("mode") or "",
+                payload.get("entry") if isinstance(payload.get("entry"), dict) else {},
             )
             self.json_response(result)
         except Exception as exc:

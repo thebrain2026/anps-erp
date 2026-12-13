@@ -2400,7 +2400,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261213-app-refresh";
+    const ANPS_MOBILE_BUILD = "v=20261213-student-entry";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -2597,81 +2597,27 @@
         state.erpUpdatedAt = payload.updated_at || state.erpUpdatedAt || "";
         return entry;
       },
+      async postEntry(collection, mode, entry) {
+        const payload = await this.request("/mobile/entry", {
+          method: "POST",
+          body: JSON.stringify({collection, mode, entry: entry || {}})
+        });
+        state.erpUpdatedAt = payload.updated_at || state.erpUpdatedAt || "";
+        return payload.entry || entry;
+      },
       async create(collection, record) {
-        const latest = await this.request("/state", { method: "GET" });
-        const erpState = latest.state || {};
         const collectionName = mobileCollectionName(collection);
-        const entry = {...record, id: record.id || `${collectionName}-${Date.now()}`, createdAt: new Date().toISOString()};
-        erpState[collectionName] = Array.isArray(erpState[collectionName]) ? erpState[collectionName] : [];
-        erpState[collectionName].unshift(entry);
-        let saved;
-        try {
-          saved = await this.request("/state", {
-            method: "POST",
-            body: JSON.stringify({state: erpState, base_updated_at: latest.updated_at || ""})
-          });
-        } catch (error) {
-          if (!error.message || !error.message.includes("conflict")) throw error;
-          const fresh = await this.request("/state", { method: "GET" });
-          const freshState = fresh.state || {};
-          freshState[collectionName] = Array.isArray(freshState[collectionName]) ? freshState[collectionName] : [];
-          if (!freshState[collectionName].some(item => item.id === entry.id)) freshState[collectionName].unshift(entry);
-          saved = await this.request("/state", {
-            method: "POST",
-            body: JSON.stringify({state: freshState, base_updated_at: fresh.updated_at || ""})
-          });
-        }
-        state.erpState = saved.state || erpState;
-        state.erpUpdatedAt = saved.updated_at || "";
+        const entry = await this.postEntry(collectionName, "create", record);
+        rememberWorkspaceItem(workspaceListForCollection(collectionName), entry);
         return entry;
       },
       async update(collection, id, patch) {
         const recordId = normalizeText(id);
         if (!recordId) throw new Error("This entry cannot be edited.");
-        let updated = null;
-        await this.saveMutatedState(erpState => {
-          const collectionName = mobileCollectionName(collection);
-          const list = Array.isArray(erpState[collectionName]) ? erpState[collectionName] : [];
-          const index = list.findIndex(item => normalizeText(item.id) === recordId);
-          if (index < 0) throw new Error("Saved entry was not found.");
-          const current = list[index] || {};
-          if (!teacherCanEditWork(current)) throw new Error("You can edit only your own entry.");
-          updated = {
-            ...current,
-            ...patch,
-            id: current.id,
-            createdAt: current.createdAt || new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          };
-          list[index] = updated;
-          erpState[collectionName] = list;
-          return updated;
-        });
-        return updated;
-      },
-      async saveMutatedState(mutator) {
-        const latest = await this.request("/state", { method: "GET" });
-        const firstState = latest.state || {};
-        const result = mutator(firstState);
-        let saved;
-        try {
-          saved = await this.request("/state", {
-            method: "POST",
-            body: JSON.stringify({state: firstState, base_updated_at: latest.updated_at || ""})
-          });
-        } catch (error) {
-          if (!error.message || !error.message.includes("conflict")) throw error;
-          const fresh = await this.request("/state", { method: "GET" });
-          const freshState = fresh.state || {};
-          mutator(freshState);
-          saved = await this.request("/state", {
-            method: "POST",
-            body: JSON.stringify({state: freshState, base_updated_at: fresh.updated_at || ""})
-          });
-        }
-        state.erpState = saved.state || firstState;
-        state.erpUpdatedAt = saved.updated_at || "";
-        return result;
+        const collectionName = mobileCollectionName(collection);
+        const entry = await this.postEntry(collectionName, "update", {...patch, id: recordId});
+        rememberWorkspaceItem(workspaceListForCollection(collectionName), entry);
+        return entry;
       },
       async saveVoiceFeePayment(admissionNo, payment, session = "") {
         const payload = await this.request("/mobile/fee-payment", {
@@ -2685,41 +2631,14 @@
       async submitHomeworkDoubt(homework, message) {
         const text = normalizeText(message);
         if (!text) throw new Error("Write your homework doubt first.");
-        let record = null;
-        await this.saveMutatedState(erpState => {
-          erpState.homeworkDoubts = Array.isArray(erpState.homeworkDoubts) ? erpState.homeworkDoubts : [];
-          const key = homeworkKey(homework);
-          const existingIndex = erpState.homeworkDoubts.findIndex(item =>
-            normalizeText(item.homeworkId) === normalizeText(key)
-            && normalizeAdmission(item.studentAdmissionNo || item.studentId) === normalizeAdmission(state.user.id)
-          );
-          const teacher = resolveHomeworkTeacher(erpState, homework, state.user);
-          const baseRecord = existingIndex >= 0 ? erpState.homeworkDoubts[existingIndex] : {};
-          record = {
-            ...baseRecord,
-            id: baseRecord.id || `HD-${Date.now()}`,
-            homeworkId: key,
-            subject: homework.subject || "Homework",
-            homeworkText: homework.text || "",
-            homeworkDue: homework.due || "",
-            className: homework.className || state.user.className || "",
-            section: state.user.section || "",
-            studentId: state.user.id || "",
-            studentAdmissionNo: state.user.admissionNo || state.user.id || "",
-            studentName: state.user.name || "Student",
-            teacherId: teacher.id || homework.teacherId || "",
-            teacherLoginId: teacher.loginId || homework.teacherLoginId || "",
-            teacherName: teacher.name || homework.teacherName || "Teacher",
-            message: text,
-            replies: Array.isArray(baseRecord.replies) ? baseRecord.replies : [],
-            status: "Open",
-            createdAt: baseRecord.createdAt || new Date().toISOString(),
-            updatedAt: new Date().toISOString()
-          };
-          if (existingIndex >= 0) erpState.homeworkDoubts[existingIndex] = record;
-          else erpState.homeworkDoubts.unshift(record);
-          return record;
+        const record = await this.postEntry("homeworkDoubts", "create", {
+          homeworkId: homework.id || homeworkKey(homework),
+          subject: homework.subject || "",
+          homeworkText: homework.text || "",
+          homeworkDue: homework.due || "",
+          message: text
         });
+        rememberWorkspaceItem("homeworkDoubts", record);
         this.request("/notifications/homework-doubt", {
           method: "POST",
           body: JSON.stringify({doubt: record})
@@ -2729,28 +2648,8 @@
       async replyHomeworkDoubt(doubtId, message) {
         const text = normalizeText(message);
         if (!text) throw new Error("Write a reply first.");
-        let updatedRecord = null;
-        await this.saveMutatedState(erpState => {
-          erpState.homeworkDoubts = Array.isArray(erpState.homeworkDoubts) ? erpState.homeworkDoubts : [];
-          const index = erpState.homeworkDoubts.findIndex(item => normalizeText(item.id) === normalizeText(doubtId));
-          if (index < 0) throw new Error("Homework doubt not found.");
-          const replies = Array.isArray(erpState.homeworkDoubts[index].replies) ? [...erpState.homeworkDoubts[index].replies] : [];
-          replies.push({
-            id: `HDR-${Date.now()}`,
-            teacherId: state.user.id || "",
-            teacherName: state.user.name || "Teacher",
-            message: text,
-            createdAt: new Date().toISOString()
-          });
-          updatedRecord = {
-            ...erpState.homeworkDoubts[index],
-            replies,
-            status: "Replied",
-            updatedAt: new Date().toISOString()
-          };
-          erpState.homeworkDoubts[index] = updatedRecord;
-          return updatedRecord;
-        });
+        const updatedRecord = await this.postEntry("homeworkDoubts", "reply", {id: doubtId, message: text});
+        rememberWorkspaceItem("homeworkDoubts", updatedRecord);
         this.request("/notifications/homework-doubt-reply", {
           method: "POST",
           body: JSON.stringify({doubt: updatedRecord})
@@ -2758,122 +2657,32 @@
         return updatedRecord;
       },
       async markComplaintSatisfied(complaintId) {
-        const latest = await this.request("/state", { method: "GET" });
-        const erpState = latest.state || {};
-        const list = Array.isArray(erpState.complaintRecords) ? [...erpState.complaintRecords] : [];
-        const index = list.findIndex(item => normalizeText(item.id || item.complaintNo) === normalizeText(complaintId));
-        if (index < 0) throw new Error("Complaint not found");
-        list[index] = {
-          ...list[index],
-          status: "Closed",
-          reviewStatus: "Closed",
-          satisfactionStatus: "Satisfied",
-          guardianSatisfied: true,
-          satisfiedAt: new Date().toISOString()
-        };
-        erpState.complaintRecords = list;
-        const saved = await this.saveStateWithConflictRetry(erpState, latest.updated_at || "");
-        state.erpState = saved.state || erpState;
-        state.erpUpdatedAt = saved.updated_at || "";
-      },
-      async saveStateWithConflictRetry(erpState, updatedAt = "") {
-        const postState = async (statePayload, baseUpdatedAt) => {
-          const headers = {"Content-Type": "application/json"};
-          const token = this.token();
-          if (token) headers.Authorization = `Bearer ${token}`;
-          const res = await fetch(`${AppConfig.apiBaseUrl}/state`, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({state: statePayload, base_updated_at: baseUpdatedAt || ""})
-          });
-          const payload = await res.json().catch(() => ({}));
-          return {res, payload};
-        };
-        const first = await postState(erpState, updatedAt);
-        if (first.res.ok && first.payload.ok !== false) return first.payload;
-        if (first.res.status === 409 && first.payload?.state) {
-          const retry = await postState(first.payload.state, first.payload.updated_at || "");
-          if (retry.res.ok && retry.payload.ok !== false) return retry.payload;
-          throw new Error(retry.payload.error || "ERP API request failed");
-        }
-        throw new Error(first.payload.error || "ERP API request failed");
+        const entry = await this.postEntry("complaintRecords", "satisfy", {id: complaintId});
+        rememberWorkspaceItem("complaints", entry);
+        return entry;
       },
       async recordStudentActivity(status = "Active") {
         if (state.role !== "student" || !state.user?.id) return;
-        const latest = await this.request("/state", { method: "GET" });
-        const erpState = latest.state || {};
-        const now = new Date();
-        const nowIso = now.toISOString();
-        const startedAt = activitySession.startedAt || nowIso;
-        const list = Array.isArray(erpState.mobileAppActivity) ? [...erpState.mobileAppActivity] : [];
-        const admissionNo = normalizeText(state.user.id);
-        const loginId = normalizeText(state.user.loginId || localStorage.getItem(AppConfig.userKey) || state.user.id);
-        const existingIndex = list.findIndex(item =>
-          normalizeAdmission(item.admissionNo) === normalizeAdmission(admissionNo)
-          || normalizeText(item.loginId).toLowerCase() === loginId.toLowerCase()
-        );
-        const previous = existingIndex >= 0 ? list[existingIndex] : {};
-        const lastSavedAt = activitySession.lastSavedAt || Date.parse(previous.lastSeenAt || previous.lastOpenedAt || startedAt) || now.getTime();
-        const additionalSeconds = Math.max(0, Math.round((now.getTime() - lastSavedAt) / 1000));
-        const record = {
-          ...previous,
-          loginId,
-          admissionNo,
-          studentName: state.user.name || previous.studentName || "",
-          klass: state.user.className || previous.klass || "",
-          role: "Student",
-          firstOpenedAt: previous.firstOpenedAt || nowIso,
-          lastOpenedAt: status === "Active" && !previous.currentSessionStartedAt ? nowIso : (previous.lastOpenedAt || nowIso),
-          currentSessionStartedAt: status === "Active" ? startedAt : "",
-          lastSeenAt: nowIso,
-          totalSeconds: Math.max(0, Number(previous.totalSeconds) || 0) + additionalSeconds,
-          sessionCount: Math.max(0, Number(previous.sessionCount) || 0) + (status === "Active" && !previous.currentSessionStartedAt ? 1 : 0),
-          status
-        };
-        if (existingIndex >= 0) list[existingIndex] = record;
-        else list.unshift(record);
-        erpState.mobileAppActivity = list;
-        const saved = await this.saveStateWithConflictRetry(erpState, latest.updated_at || "");
-        state.erpState = saved.state || erpState;
-        state.erpUpdatedAt = saved.updated_at || "";
-        activitySession.lastSavedAt = now.getTime();
+        const now = Date.now();
+        const additionalSeconds = Math.max(0, Math.round((now - (activitySession.lastSavedAt || now)) / 1000));
+        const newSession = status === "Active" && !activitySession.posted;
+        await this.postEntry("mobileAppActivity", "touch", {
+          status,
+          additionalSeconds,
+          startedAt: activitySession.startedAt || new Date().toISOString(),
+          newSession
+        });
+        activitySession.lastSavedAt = now;
+        if (status === "Active") activitySession.posted = true;
+        if (status !== "Active") activitySession.posted = false;
       },
       async submitTeacherAdvisoryExplanation(advisoryId, explanation) {
-        const applyExplanation = sourceState => {
-          const list = Array.isArray(sourceState.teacherAdvisories) ? [...sourceState.teacherAdvisories] : [];
-          const index = list.findIndex(item => normalizeText(item.id) === normalizeText(advisoryId));
-          if (index < 0) throw new Error("Teacher advisory not found.");
-          list[index] = {
-            ...list[index],
-            explanation: String(explanation || "").trim(),
-            explainedAt: new Date().toISOString(),
-            status: "Explained"
-          };
-          sourceState.teacherAdvisories = list;
-          return list[index];
-        };
-        const latest = await this.request("/state", { method: "GET" });
-        const erpState = latest.state || {};
-        const updatedRecord = applyExplanation(erpState);
-        const saved = await this.saveStateWithConflictRetry(erpState, latest.updated_at || "");
-        let savedState = saved.state || erpState;
-        const savedRecord = (savedState.teacherAdvisories || []).find(item => normalizeText(item.id) === normalizeText(advisoryId));
-        if (!normalizeText(savedRecord?.explanation)) {
-          const fresh = await this.request("/state", { method: "GET" });
-          const freshState = fresh.state || {};
-          const replayedRecord = applyExplanation(freshState);
-          const replayed = await this.request("/state", {
-            method: "POST",
-            body: JSON.stringify({state: freshState, base_updated_at: fresh.updated_at || ""})
-          });
-          savedState = replayed.state || freshState;
-          state.erpState = savedState;
-          state.erpUpdatedAt = replayed.updated_at || "";
-          return replayedRecord;
-        }
-        state.erpState = savedState;
-        state.erpUpdatedAt = saved.updated_at || "";
-        return updatedRecord;
+        const entry = await this.postEntry("teacherAdvisories", "explain", {
+          id: advisoryId,
+          explanation: String(explanation || "").trim()
+        });
+        rememberWorkspaceItem("teacherAdvisories", entry);
+        return entry;
       }
     }
 
@@ -3143,6 +2952,33 @@
       localStorage.removeItem(AppConfig.roleKey);
       localStorage.removeItem(AppConfig.userKey);
       localStorage.removeItem(AppConfig.sessionKey);
+    }
+
+    function workspaceListForCollection(collectionName) {
+      const map = {
+        syllabusEntries: "syllabus",
+        marksheetEntries: "results",
+        classworkEntries: "classwork",
+        homework: "homework",
+        teacherNoticeRequests: "teacherNoticeRequests",
+        complaintRecords: "complaints",
+        teacherLeaves: "leaves",
+        studentAbsenceRequests: "absenceRequests",
+        teacherRatings: "ratings",
+        homeworkDoubts: "homeworkDoubts",
+        teacherAdvisories: "teacherAdvisories"
+      };
+      return map[collectionName] || "";
+    }
+
+    function rememberWorkspaceItem(listName, entry) {
+      if (!state.workspace || !listName || !entry) return;
+      const list = Array.isArray(state.workspace[listName]) ? state.workspace[listName] : [];
+      const id = normalizeText(entry.id || entry.complaintNo);
+      const index = id ? list.findIndex(item => normalizeText(item.id || item.complaintNo) === id) : -1;
+      if (index >= 0) list[index] = {...list[index], ...entry};
+      else list.unshift(entry);
+      state.workspace[listName] = list;
     }
 
     function mobileCollectionName(collection) {
@@ -3655,10 +3491,13 @@
 
     function teacherCanEditWork(item = {}) {
       const teacherId = normalizeText(item.teacherId);
+      const teacherLogin = normalizeText(item.teacherLoginId).toLowerCase();
       const teacherName = normalizeText(item.teacherName || item.teacher || item.createdBy).toLowerCase();
       const myId = normalizeText(state.user?.id);
+      const myLogin = normalizeText(state.user?.loginId).toLowerCase();
       const myName = normalizeText(state.user?.name).toLowerCase();
       if (teacherId && myId && teacherId === myId) return true;
+      if (teacherLogin && myLogin && teacherLogin === myLogin) return true;
       if (teacherName && myName && teacherName === myName) return true;
       return false;
     }
@@ -5860,7 +5699,6 @@
         }
         try {
           await AppApi.submitTeacherAdvisoryExplanation(advisoryId, explanation);
-          state.workspace = await AppApi.workspace("teacher", state.user.id);
           renderTeacherViews();
           toast("Explanation sent to ERP.");
         } catch (error) {
@@ -5888,7 +5726,6 @@
         }
         try {
           await AppApi.replyHomeworkDoubt(doubtId, message);
-          state.workspace = await AppApi.workspace("teacher", state.user.id);
           renderTeacherViews();
           toast("Reply sent to student.");
         } catch (error) {
@@ -5922,7 +5759,6 @@
         event.preventDefault();
         const [className, subject] = $("#syllabusSubject").value.split("|");
         await AppApi.create("syllabus", { teacherId: state.user.id, className, subject, topic: $("#syllabusTopic").value, progress: $("#syllabusProgress").value });
-        state.workspace = await AppApi.workspace("teacher", state.user.id);
         renderTeacherViews();
         toast("Syllabus saved");
       });
@@ -5967,7 +5803,6 @@
           source: "Teacher App",
           subjects: [{ subject, marks: total, max: maxTotal, grade }]
         });
-        state.workspace = await AppApi.workspace("teacher", state.user.id);
         renderTeacherViews();
         toast("Marks sent to ERP for review");
       });
@@ -6023,7 +5858,6 @@
               source: "Teacher App"
             });
             state.editingHomeworkId = "";
-            state.workspace = await AppApi.workspace("teacher", state.user.id);
             renderTeacherViews();
             toast("Homework updated");
           } else {
@@ -6058,7 +5892,6 @@
             await AppApi.create("classwork", fields);
             toast("Classwork saved");
           }
-          state.workspace = await AppApi.workspace("teacher", state.user.id);
           renderTeacherViews();
         } catch (error) {
           toast(error.message || "Classwork could not be saved.");
@@ -6081,7 +5914,6 @@
           status: "Pending",
           createdDate: todayIso
         });
-        state.workspace = await AppApi.workspace("teacher", state.user.id);
         renderTeacherViews();
         toast("Notice request sent for ERP approval");
       });
@@ -6112,7 +5944,6 @@
           source: "Teacher App",
           status: "Open"
         });
-        state.workspace = await AppApi.workspace("teacher", state.user.id);
         renderTeacherViews();
         toast("Complaint submitted");
       });
@@ -6142,7 +5973,6 @@
         }
         try {
           await AppApi.create("leaves", { teacherId: state.user.id, teacherName: state.user.name, from: $("#leaveFrom").value, to: $("#leaveTo").value, type: $("#leaveType").value, reason: $("#leaveReason").value, attachment, status: "Pending" });
-          state.workspace = await AppApi.workspace("teacher", state.user.id);
           renderTeacherViews();
           toast("Leave application submitted");
         } catch (error) {
@@ -6180,7 +6010,6 @@
             source: "Student App",
             status: "Intimated"
           });
-          state.workspace = await AppApi.workspace("student", state.user.id);
           renderStudentViews();
           openView("leave");
           toast("Absence intimation sent to school");
@@ -6222,7 +6051,6 @@
           }
           try {
             await AppApi.submitHomeworkDoubt(homework, message);
-            state.workspace = await AppApi.workspace("student", state.user.id);
             renderStudentViews();
             toast("Question sent to teacher.");
           } catch (error) {
@@ -6257,7 +6085,6 @@
           button.textContent = "Saving...";
           try {
             await AppApi.markComplaintSatisfied(complaintId);
-            state.workspace = await AppApi.workspace("student", state.user.id);
             renderStudentViews();
             toast("Complaint closed as satisfied");
           } catch (error) {
@@ -6278,7 +6105,6 @@
           date: todayIso,
           anonymousKey: `anon-${Date.now()}`
         });
-        state.workspace = await AppApi.workspace("student", state.user.id);
         renderStudentViews();
         toast("Anonymous rating submitted");
       });
