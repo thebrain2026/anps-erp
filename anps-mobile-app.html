@@ -2400,7 +2400,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261213-homework-send";
+    const ANPS_MOBILE_BUILD = "v=20261213-app-refresh";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -2515,11 +2515,12 @@
         return { token: payload.token, user };
       },
       async workspace(role, userId) {
-        const payload = await this.request("/state", { method: "GET" });
-        state.erpState = payload.state || {};
+        const payload = await this.request("/mobile/workspace", { method: "GET" });
+        const nextState = payload.state || {};
+        state.erpState = nextState;
         state.erpUpdatedAt = payload.updated_at || "";
-        if (role === "student") return buildStudentWorkspace(state.erpState, userId);
-        return buildTeacherWorkspace(state.erpState, userId);
+        if (role === "student") return buildStudentWorkspace(nextState, userId);
+        return buildTeacherWorkspace(nextState, userId);
       },
       async registerPushToken(token) {
         if (!token || !state.user) return null;

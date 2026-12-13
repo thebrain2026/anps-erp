@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+import gzip
 import hashlib
 import json
 import hmac
@@ -4320,6 +4321,155 @@ def append_mobile_homework(username, full_name, class_name, subject, text, due, 
     }
 
 
+_MOBILE_SECRET_KEYS = {"password", "passwordhash", "pass", "pin", "secret", "token", "apikey"}
+
+# Lists the phone screens already read. The ledger and the other students stay out of a student refresh.
+_MOBILE_WORKSPACE_KEYS = (
+    "activeSession",
+    "selectedSession",
+    "mobileAppSettings",
+    "tuitionFineSetup",
+    "transportFineSetup",
+    "notices",
+    "holidayReports",
+    "homework",
+    "homeworkDoubts",
+    "classworkEntries",
+    "syllabusEntries",
+    "complaintRecords",
+    "studentAbsenceRequests",
+    "marksheetEntries",
+    "resultEntries",
+    "classTimetableEntries",
+    "staffMembers",
+    "staff",
+    "classSubjectAssignments",
+    "customSubjects",
+    "teacherNoticeRequests",
+    "teacherAdvisories",
+    "teacherRatings",
+    "teacherLeaves",
+    "fees",
+    "feeReceipts",
+    "deletedHomeworkIds",
+)
+
+
+def _without_secrets(item):
+    if not isinstance(item, dict):
+        return item
+    return {
+        key: value
+        for key, value in item.items()
+        if str(key).replace("_", "").lower() not in _MOBILE_SECRET_KEYS
+    }
+
+
+def _public_records(items):
+    return [
+        _without_secrets(item)
+        for item in (items or [])
+        if isinstance(item, dict)
+    ]
+
+
+def _mobile_active_students(state):
+    return [
+        item
+        for item in (state.get("students") or [])
+        if isinstance(item, dict)
+        and str(item.get("status") or "").strip().lower() not in {"disabled", "inactive"}
+    ]
+
+
+def mobile_student_for_user(state, username):
+    """Same match the phone uses in findStudentByLogin."""
+    wanted = str(username or "").strip()
+    account = next(
+        (
+            item
+            for item in (state.get("studentUserAccounts") or [])
+            if isinstance(item, dict)
+            and str(item.get("loginId") or item.get("id") or "").strip().lower() == wanted.lower()
+        ),
+        None,
+    )
+    admission = str((account or {}).get("admissionNo") or wanted).strip()
+    students = _mobile_active_students(state)
+    exact = next(
+        (
+            item
+            for item in students
+            if normalize_admission_no(item.get("admissionNo")) == normalize_admission_no(admission)
+        ),
+        None,
+    )
+    if exact:
+        return exact
+    tail = normalize_admission_no(wanted)[-4:]
+    if len(tail) >= 4:
+        return next(
+            (
+                item
+                for item in students
+                if normalize_admission_no(item.get("admissionNo")).endswith(tail)
+            ),
+            {},
+        )
+    return {}
+
+
+def _student_payment_slice(state, student):
+    books = state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {}
+    session = str(state.get("activeSession") or state.get("selectedSession") or "").strip() or next(iter(books), "")
+    session_book = books.get(session) if session and isinstance(books.get(session), dict) else {}
+    admission = normalize_admission_no((student or {}).get("admissionNo") or (student or {}).get("id"))
+    kept = {}
+    if admission:
+        for key, payments in session_book.items():
+            if normalize_admission_no(key) == admission:
+                kept[key] = payments
+    return {session: kept} if session else {}
+
+
+def _matching_student_accounts(state, username, student):
+    wanted = str(username or "").strip().lower()
+    admission = normalize_admission_no((student or {}).get("admissionNo") or (student or {}).get("id"))
+    matched = []
+    for item in state.get("studentUserAccounts") or []:
+        if not isinstance(item, dict):
+            continue
+        login = str(item.get("loginId") or item.get("id") or item.get("username") or "").strip().lower()
+        item_admission = normalize_admission_no(item.get("admissionNo") or item.get("admission_no"))
+        if (wanted and login == wanted) or (admission and item_admission == admission):
+            matched.append(_without_secrets(item))
+    return matched
+
+
+def mobile_workspace_state(state, user):
+    """Data one phone screen needs. A student refresh does not include every other ledger."""
+    state = state if isinstance(state, dict) else {}
+    user = user if isinstance(user, dict) else {}
+    slim = {key: state[key] for key in _MOBILE_WORKSPACE_KEYS if key in state}
+    if isinstance(slim.get("staffMembers"), list):
+        slim["staffMembers"] = _public_records(slim["staffMembers"])
+    if isinstance(slim.get("staff"), list):
+        slim["staff"] = _public_records(slim["staff"])
+    slim["userAccessAccounts"] = _public_records(state.get("userAccessAccounts") or [])
+    role = str(user.get("role_name") or user.get("role") or "").strip().lower()
+    if role == "student":
+        student = mobile_student_for_user(state, user.get("username"))
+        slim["students"] = [_without_secrets(student)] if student else []
+        slim["studentUserAccounts"] = _matching_student_accounts(state, user.get("username"), student)
+        slim["collectedPayments"] = _student_payment_slice(state, student)
+        return slim
+    slim["students"] = state.get("students") if isinstance(state.get("students"), list) else []
+    slim["collectedPayments"] = state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {}
+    slim["deletedPaymentReceipts"] = state.get("deletedPaymentReceipts") if isinstance(state.get("deletedPaymentReceipts"), dict) else {}
+    slim["studentUserAccounts"] = []
+    return slim
+
+
 def table_rows(table, limit=500):
     allowed = {
         "schools",
@@ -5609,6 +5759,17 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
             if not self.authorized():
                 return
             return self.json_response({"ok": True, "summary": module_report(query_params(self.path))})
+        if path == "/api/mobile/workspace":
+            if not self.authorized():
+                return
+            token = self.headers.get("Authorization", "").replace("Bearer ", "", 1).strip()
+            user = get_session_user(token) or {}
+            record = read_state_record()
+            return self.json_response({
+                "ok": True,
+                "updated_at": record.get("updated_at") if record else None,
+                "state": mobile_workspace_state(record.get("state") if record else {}, user),
+            }, compress=True)
         if path == "/api/state":
             if not self.authorized():
                 return
@@ -6139,12 +6300,19 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
         except Exception as exc:
             self.json_response({"ok": False, "error": str(exc)}, status=400)
 
-    def json_response(self, payload, status=200):
+    def json_response(self, payload, status=200, compress=False):
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        encoding = ""
+        if compress and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+            raw = gzip.compress(raw, compresslevel=6)
+            encoding = "gzip"
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if encoding:
+            self.send_header("Content-Encoding", encoding)
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Vary", "Accept-Encoding")
         self.end_headers()
         self.wfile.write(raw)
 
