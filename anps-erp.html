@@ -1673,10 +1673,15 @@
 
       <section class="view" id="teachersRating">
         <div class="panel">
-          <div class="panel-head"><div><p class="eyebrow">Human resources</p><h2>Teachers Rating</h2></div></div>
-          <div class="module-status">
-            <article><div><strong>No ratings</strong><small>No teacher ratings entered yet</small></div><span class="status-pill stable">Empty</span></article>
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Human resources</p>
+              <h2>Teachers Rating</h2>
+              <small>Ratings sent from the student app.</small>
+            </div>
+            <small id="teachersRatingSummary">0 ratings</small>
           </div>
+          <div class="module-status" id="teachersRatingList"></div>
         </div>
       </section>
 
@@ -4251,6 +4256,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./new-school-os.js?v=20261213-homework-send"></script>
+  <script src="./new-school-os.js?v=20261213-teacher-rating"></script>
 </body>
 </html>

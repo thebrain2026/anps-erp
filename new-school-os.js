@@ -14,6 +14,7 @@ const notices = [];
 const teacherNoticeRequests = [];
 const teacherLeaves = [];
 const teacherAdvisories = [];
+const teacherRatings = [];
 const homework = [];
 const homeworkDoubts = [];
 const deletedHomeworkIds = {};
@@ -548,6 +549,7 @@ function getAppStateSnapshot() {
     teacherNoticeRequests,
     teacherLeaves,
     teacherAdvisories,
+    teacherRatings,
     homework,
     homeworkDoubts,
     deletedHomeworkIds: {...deletedHomeworkIds},
@@ -1831,6 +1833,9 @@ function applySavedState(saved = {}) {
     if (Array.isArray(saved.teacherAdvisories)) {
       teacherAdvisories.splice(0, teacherAdvisories.length, ...saved.teacherAdvisories);
     }
+    if (Array.isArray(saved.teacherRatings)) {
+      teacherRatings.splice(0, teacherRatings.length, ...saved.teacherRatings);
+    }
     if (Array.isArray(saved.homework)) {
       homework.splice(0, homework.length, ...saved.homework);
       pruneExpiredHomeworkAttachments();
@@ -2089,6 +2094,7 @@ function applyProductionCleanSeedOnce() {
   teacherNoticeRequests.splice(0, teacherNoticeRequests.length);
   teacherLeaves.splice(0, teacherLeaves.length);
   teacherAdvisories.splice(0, teacherAdvisories.length);
+  teacherRatings.splice(0, teacherRatings.length);
   homework.splice(0, homework.length);
   homeworkDoubts.splice(0, homeworkDoubts.length);
   Object.keys(deletedHomeworkIds).forEach(key => delete deletedHomeworkIds[key]);
@@ -2587,6 +2593,7 @@ function renderActiveView(viewName = document.querySelector(".view.active")?.id 
   if (viewName === "staffAttendance") renderStaffAttendance();
   if (viewName === "approveLeave") renderLeaveApprovalRequests();
   if (viewName === "teacherAdvisory") renderTeacherAdvisory();
+  if (viewName === "teachersRating") renderTeachersRating();
   if (viewName === "disableStudent") renderDisabledStudents();
   if (viewName === "noticeBoard") renderNoticeBoard();
   if (viewName === "teacherNoticeRequests") renderTeacherNoticeRequests();
@@ -7950,6 +7957,32 @@ function getTeacherAdvisoryStaff(staffId = "") {
     || String(staff.email || "").trim().toLowerCase() === clean
     || String(staff.name || "").trim().toLowerCase() === clean
   ) || {};
+}
+
+function renderTeachersRating() {
+  const host = document.getElementById("teachersRatingList");
+  const summary = document.getElementById("teachersRatingSummary");
+  const rows = Array.isArray(teacherRatings) ? teacherRatings : [];
+  if (summary) summary.textContent = `${rows.length} rating${rows.length === 1 ? "" : "s"}`;
+  if (!host) return;
+  if (!rows.length) {
+    host.innerHTML = `<article><div><strong>No ratings</strong><small>Ratings sent from the student app will appear here.</small></div><span class="status-pill stable">Empty</span></article>`;
+    return;
+  }
+  const groups = new Map();
+  rows.forEach(item => {
+    const name = String(item.teacherName || item.teacherId || "Teacher").trim() || "Teacher";
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name).push(item);
+  });
+  host.innerHTML = [...groups.entries()].map(([name, items]) => {
+    const average = (items.reduce((sum, item) => sum + Number(item.rating || 0), 0) / items.length).toFixed(1);
+    const lines = items.slice(0, 12).map(item => {
+      const comment = String(item.comment || "").trim();
+      return `<small>${escapeHtml(item.date || "-")} | ${escapeHtml(item.studentName || "Student")} | ${escapeHtml(String(item.rating || ""))}/5${comment ? ` | ${escapeHtml(comment)}` : ""}</small>`;
+    }).join("<br>");
+    return `<article><div><strong>${escapeHtml(name)}</strong><small>${escapeHtml(average)}/5 from ${items.length} student rating${items.length === 1 ? "" : "s"}</small><div>${lines}</div></div><span class="status-pill stable">${escapeHtml(average)}</span></article>`;
+  }).join("");
 }
 
 function renderTeacherAdvisory() {

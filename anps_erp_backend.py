@@ -4518,12 +4518,26 @@ def mobile_workspace_state(state, user):
         slim["students"] = [_without_secrets(student)] if student else []
         slim["studentUserAccounts"] = _matching_student_accounts(state, user.get("username"), student)
         slim["collectedPayments"] = _student_payment_slice(state, student)
+        slim["teacherRatings"] = []
         return slim
     slim["students"] = state.get("students") if isinstance(state.get("students"), list) else []
     slim["collectedPayments"] = state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {}
     slim["deletedPaymentReceipts"] = state.get("deletedPaymentReceipts") if isinstance(state.get("deletedPaymentReceipts"), dict) else {}
     slim["studentUserAccounts"] = []
+    slim["teacherRatings"] = _phone_teacher_ratings(slim.get("teacherRatings"), user, state)
     return slim
+
+
+def _phone_teacher_ratings(items, user, state):
+    """Teacher phone sees only that teacher's ratings, without the student name."""
+    identity = _teacher_identity(state, user)
+    hidden = {"studentId", "studentName", "admissionNo", "studentAdmissionNo"}
+    visible = []
+    for item in items or []:
+        if not isinstance(item, dict) or not _teacher_owns(item, identity):
+            continue
+        visible.append({key: value for key, value in item.items() if key not in hidden})
+    return visible
 
 
 _MOBILE_ENTRY_ROLES = {
@@ -4710,6 +4724,46 @@ def _find_homework_for_doubt(state, payload):
     return None
 
 
+def _resolve_rating_teacher(state, teacher_id):
+    wanted = str(teacher_id or "").strip().lower()
+    if not wanted:
+        raise ValueError("Choose a teacher")
+    staff_list = [
+        item
+        for item in (state.get("staffMembers") or state.get("staff") or [])
+        if isinstance(item, dict)
+    ]
+    staff = next(
+        (
+            item
+            for item in staff_list
+            if wanted in {
+                str(item.get("staffId") or "").strip().lower(),
+                str(item.get("id") or "").strip().lower(),
+                str(item.get("email") or "").strip().lower(),
+                str(item.get("name") or item.get("staffName") or "").strip().lower(),
+            }
+        ),
+        None,
+    )
+    if not staff:
+        raise ValueError("Choose a teacher")
+    staff_id = str(staff.get("staffId") or staff.get("id") or "").strip()
+    name = str(staff.get("name") or staff.get("staffName") or "Teacher").strip() or "Teacher"
+    login = ""
+    for account in state.get("userAccessAccounts") or []:
+        if not isinstance(account, dict):
+            continue
+        account_staff = str(account.get("staffId") or "").strip().lower()
+        account_name = str(account.get("staffName") or account.get("name") or "").strip().lower()
+        if (staff_id and account_staff == staff_id.lower()) or (name and account_name == name.lower()):
+            login = str(account.get("loginId") or account.get("username") or "").strip()
+            if not staff_id:
+                staff_id = str(account.get("staffId") or "").strip()
+            break
+    return staff_id or str(teacher_id).strip(), login, name
+
+
 def apply_mobile_entry(state, user, collection, mode, payload):
     """Insert or update one mobile entry. Does not touch students or receipts."""
     state = state if isinstance(state, dict) else {}
@@ -4754,9 +4808,7 @@ def apply_mobile_entry(state, user, collection, mode, payload):
         return entry
 
     if collection == "teacherRatings" and mode == "create":
-        teacher_id = _clip_text(payload.get("teacherId"), 80)
-        if not teacher_id:
-            raise ValueError("Choose a teacher")
+        teacher_id, teacher_login, teacher_name = _resolve_rating_teacher(state, payload.get("teacherId"))
         try:
             rating = int(payload.get("rating") or 0)
         except (TypeError, ValueError):
@@ -4768,6 +4820,8 @@ def apply_mobile_entry(state, user, collection, mode, payload):
             "createdAt": now,
             "updatedAt": now,
             "teacherId": teacher_id,
+            "teacherLoginId": teacher_login,
+            "teacherName": teacher_name,
             "studentId": admission,
             "studentName": student_name,
             "rating": rating,

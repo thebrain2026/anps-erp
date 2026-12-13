@@ -2400,7 +2400,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261213-student-entry";
+    const ANPS_MOBILE_BUILD = "v=20261213-teacher-rating";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -3425,7 +3425,7 @@
         ),
         complaints: erpState.complaintRecords || [],
         teacherComplaints: [],
-        ratings: (erpState.teacherRatings || []).filter(item => normalizeText(item.teacherId) === normalizeText(state.user.id)),
+        ratings: (erpState.teacherRatings || []).filter(item => teacherRatingMatches(item, userId)),
         leaves: (erpState.teacherLeaves || []).filter(item => normalizeText(item.teacherId) === normalizeText(state.user.id))
       };
     }
@@ -3487,6 +3487,19 @@
       if (!recordId) return "";
       const label = kind === "classwork" ? "Edit classwork" : "Edit homework";
       return `<button class="work-edit" type="button" data-edit-${kind}="${escapeHtml(recordId)}" title="${label}" aria-label="${label}"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 20h4.7L19.3 9.4a2.1 2.1 0 0 0 0-3L17.6 4.7a2.1 2.1 0 0 0-3 0L4 15.3V20Zm3.8-2H6v-1.8l8.5-8.5 1.8 1.8L7.8 18Zm7.9-11.5.4-.4 1.8 1.8-.4.4-1.8-1.8Z"/></svg></button>`;
+    }
+
+    function teacherRatingMatches(item = {}, userId = "") {
+      const mine = [state.user?.id, state.user?.loginId, userId]
+        .map(value => normalizeText(value).toLowerCase())
+        .filter(Boolean);
+      const theirs = [item.teacherId, item.teacherLoginId]
+        .map(value => normalizeText(value).toLowerCase())
+        .filter(Boolean);
+      if (theirs.some(value => mine.includes(value))) return true;
+      const teacherName = normalizeText(item.teacherName).toLowerCase();
+      const myName = normalizeText(state.user?.name).toLowerCase();
+      return Boolean(teacherName && myName && teacherName === myName);
     }
 
     function teacherCanEditWork(item = {}) {
@@ -5446,7 +5459,7 @@
       $("#attendanceHost").innerHTML = card({ title: "Attendance Summary", meta: `${user.attendance} attendance`, body: "Month-wise attendance API can be connected here.", badge: "Student" });
       $("#ratingTitle").textContent = "Teacher Rating";
       $("#ratingTotal").textContent = "Anonymous";
-      $("#ratingFormHost").innerHTML = `<article class="card"><form class="form-grid" id="studentRatingForm"><label>Teacher<select id="ratingTeacher">${ws.teachers.map(teacher => `<option value="${teacher.id}">${teacher.name} - ${teacher.department}</option>`).join("")}</select></label><label>Rating<select id="ratingScore"><option value="5">5 - Excellent</option><option value="4">4 - Very Good</option><option value="3">3 - Good</option><option value="2">2 - Needs Improvement</option><option value="1">1 - Poor</option></select></label><label>Feedback<textarea id="ratingComment" placeholder="Optional feedback"></textarea></label><button class="primary" type="submit">Submit Anonymous Rating</button></form></article>`;
+      $("#ratingFormHost").innerHTML = `<article class="card"><form class="form-grid" id="studentRatingForm"><label>Teacher<select id="ratingTeacher">${ws.teachers.map(teacher => `<option value="${escapeHtml(teacher.id)}">${escapeHtml(teacher.name)} - ${escapeHtml(teacher.department)}</option>`).join("")}</select></label><label>Rating<select id="ratingScore"><option value="5">5 - Excellent</option><option value="4">4 - Very Good</option><option value="3">3 - Good</option><option value="2">2 - Needs Improvement</option><option value="1">1 - Poor</option></select></label><label>Feedback<textarea id="ratingComment" placeholder="Optional feedback"></textarea></label><button class="primary" id="studentRatingSubmit" type="submit">Submit Anonymous Rating</button><small id="studentRatingStatus"></small></form></article>`;
       $("#ratingList").innerHTML = card({ title: "Anonymous Rating", meta: "Teacher will see average score only.", body: "Teacher app will hide student identity. Main ERP can keep identity for admin audit.", badge: "Private" });
       $("#subjectsList").innerHTML = "";
       const myComplaints = ws.complaints.filter(item => {
@@ -6096,17 +6109,34 @@
       });
       $("#studentRatingForm")?.addEventListener("submit", async event => {
         event.preventDefault();
-        await AppApi.create("ratings", {
-          teacherId: $("#ratingTeacher").value,
-          studentId: state.user.id,
-          studentName: state.user.name,
-          rating: Number($("#ratingScore").value),
-          comment: $("#ratingComment").value.trim(),
-          date: todayIso,
-          anonymousKey: `anon-${Date.now()}`
-        });
-        renderStudentViews();
-        toast("Anonymous rating submitted");
+        const button = $("#studentRatingSubmit");
+        const status = $("#studentRatingStatus");
+        if (button?.disabled) return;
+        if (!$("#ratingTeacher")?.value) {
+          toast("Choose a teacher");
+          return;
+        }
+        if (button) {
+          button.disabled = true;
+          button.textContent = "Sending...";
+        }
+        if (status) status.textContent = "Sending rating...";
+        try {
+          await AppApi.create("ratings", {
+            teacherId: $("#ratingTeacher").value,
+            rating: Number($("#ratingScore").value),
+            comment: $("#ratingComment").value.trim()
+          });
+          renderStudentViews();
+          toast("Anonymous rating submitted");
+        } catch (error) {
+          if (button) {
+            button.disabled = false;
+            button.textContent = "Submit Anonymous Rating";
+          }
+          if (status) status.textContent = "Could not send. Please try again.";
+          toast(error.message || "Rating could not be sent.");
+        }
       });
       $("#studentComplaintForm")?.addEventListener("submit", async event => {
         event.preventDefault();
