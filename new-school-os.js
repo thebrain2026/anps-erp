@@ -16,6 +16,7 @@ const teacherLeaves = [];
 const teacherAdvisories = [];
 const homework = [];
 const homeworkDoubts = [];
+const deletedHomeworkIds = {};
 const admissionEnquiries = [];
 const complaintRecords = [];
 const studentAbsenceRequests = [];
@@ -97,6 +98,40 @@ const financeSessions = {
 };
 
 let activeSession = "2026-27";
+let activeSessionTouchedAt = "";
+
+function commitActiveSession(session) {
+  const next = String(session || "").trim();
+  if (!next) return;
+  activeSession = next;
+  activeSessionTouchedAt = new Date().toISOString();
+}
+
+function activeSessionChoice(primary = {}, secondary = {}) {
+  const primaryTouch = String(primary.activeSessionTouchedAt || "");
+  const secondaryTouch = String(secondary.activeSessionTouchedAt || "");
+  const primarySession = String(primary.activeSession || "").trim();
+  const secondarySession = String(secondary.activeSession || "").trim();
+  if (primaryTouch && primaryTouch >= secondaryTouch && primarySession) {
+    return {activeSession: primarySession, activeSessionTouchedAt: primaryTouch};
+  }
+  if (secondarySession) {
+    return {activeSession: secondarySession, activeSessionTouchedAt: secondaryTouch};
+  }
+  if (primarySession) {
+    return {activeSession: primarySession, activeSessionTouchedAt: primaryTouch};
+  }
+  return {activeSession: "", activeSessionTouchedAt: ""};
+}
+
+function pickActiveSessionFields(primary = {}, secondary = {}) {
+  const choice = activeSessionChoice(primary, secondary);
+  if (!choice.activeSession) return {};
+  return {
+    activeSession: choice.activeSession,
+    activeSessionTouchedAt: choice.activeSessionTouchedAt || ""
+  };
+}
 let activeSchoolId = "anps";
 let activeSchoolName = "Alfred Nobel Public School";
 let activeFeeStudentAdmissionNo = "";
@@ -106,6 +141,7 @@ let feeBookReturnStudentAdmissionNo = "";
 let activeDailyCollectionDate = "";
 const viewHistoryStack = [];
 const collectedPayments = {};
+const serverCollectedPayments = {};
 const deletedPaymentReceipts = {};
 const deletedStudents = {};
 const deletedStaff = {};
@@ -151,12 +187,14 @@ let backendSyncReady = false;
 let backendHydrating = false;
 let backendLastUpdatedAt = "";
 let backendLastLocalSaveAt = 0;
+let backendSaveRetryCount = 0;
 let transportBackendSavePending = false;
 let backendNetworkFailCount = 0;
 let backendLastHealthOkAt = 0;
 const BACKEND_SAVE_DEBOUNCE_MS = 250;
-const BACKEND_AUTO_SYNC_INTERVAL_MS = 15000;
-const BACKEND_LOCAL_SAVE_GUARD_MS = 5000;
+const BACKEND_AUTO_SYNC_INTERVAL_MS = 8000;
+const BACKEND_LOCAL_SAVE_GUARD_MS = 2500;
+const BACKEND_SAVE_MAX_RETRIES = 3;
 const BACKEND_OFFLINE_FAIL_THRESHOLD = 5;
 const BACKEND_HEALTH_GRACE_MS = 60000;
 const BACKEND_FETCH_TIMEOUT_MS = 25000;
@@ -301,6 +339,7 @@ const titleMap = {
   complaintsDesk: "Complaint Book",
   students: "Student Details",
   studentAdmission: "Student Admission",
+  promoteStudents: "Promote Students",
   disableStudent: "Disable Student",
   bulkDeleteStudent: "Bulk Delete",
   studentAbsence: "Student Absence",
@@ -309,6 +348,10 @@ const titleMap = {
   bankBook: "Bank Book",
   bankReconciliation: "Bank Reconciliation",
   dueFeesSearch: "Search Due Fees",
+  dayBoarders: "Deboarders",
+  roboticsStudents: "Robotics",
+  tuitionFeeStudents: "Tuition Fees",
+  transportFeeStudents: "Transport Fees",
   upiPaymentVerification: "UPI Verification",
   feeMaster: "Fee Master",
   feeGroup: "Fee Group",
@@ -377,8 +420,8 @@ const ACCESS_ACTIONS = ["view", "add", "edit", "delete", "print"];
 const ACCESS_PERMISSION_GROUPS = [
   {name: "Dashboard", modules: ["dashboard", "dashboardFeesCollection"]},
   {name: "Front Office", modules: ["admissionEnquiry", "complaintRegister", "complaintsDesk"]},
-  {name: "Student Information", modules: ["students", "studentAdmission", "disableStudent", "bulkDeleteStudent", "studentAbsence"]},
-  {name: "Fees Collection", modules: ["finance", "feeBook", "bankBook", "bankReconciliation", "dueFeesSearch", "upiPaymentVerification", "feeMaster", "feeGroup", "addClassSection", "tuitionFineSetup", "feeReminder"]},
+  {name: "Student Information", modules: ["students", "studentAdmission", "promoteStudents", "disableStudent", "bulkDeleteStudent", "studentAbsence"]},
+  {name: "Fees Collection", modules: ["finance", "feeBook", "bankBook", "bankReconciliation", "dueFeesSearch", "dayBoarders", "roboticsStudents", "tuitionFeeStudents", "transportFeeStudents", "upiPaymentVerification", "feeMaster", "feeGroup", "addClassSection", "tuitionFineSetup", "feeReminder"]},
   {name: "Human Resources", modules: ["staffDetails", "staffAttendance", "applyLeave", "leaveType", "approveLeave", "teachersRating", "teacherAdvisory", "department", "designation", "disabledStaff"]},
   {name: "Communication", modules: ["noticeBoard", "teacherNoticeRequests", "sendSms"]},
   {name: "Homework", modules: ["addHomework", "teacherHomework", "homeworkDoubts", "dailyAssignment"]},
@@ -490,10 +533,12 @@ function getPersistableTimetableEntries() {
 
 function getAppStateSnapshot() {
   sanitizeStaffAttendanceRecords();
+  collapseCollectedPaymentKeys(collectedPayments);
   return {
     students,
     financeSessions,
     activeSession,
+    activeSessionTouchedAt,
     collectedPayments,
     deletedPaymentReceipts,
     deletedStudents,
@@ -505,6 +550,7 @@ function getAppStateSnapshot() {
     teacherAdvisories,
     homework,
     homeworkDoubts,
+    deletedHomeworkIds: {...deletedHomeworkIds},
     admissionEnquiries,
     complaintRecords,
     studentAbsenceRequests,
@@ -684,20 +730,41 @@ function mergeStudentServicesForLegacyConflict(primary = {}, secondary = {}) {
   return [...services];
 }
 
+function mergeSessionEnrollments(existing = {}, incoming = {}) {
+  const merged = {};
+  [existing, incoming].forEach(source => {
+    if (!source || typeof source !== "object") return;
+    Object.entries(source).forEach(([session, enrollment]) => {
+      const sessionName = String(session || "").trim();
+      if (!sessionName) return;
+      merged[sessionName] = {
+        ...(merged[sessionName] && typeof merged[sessionName] === "object" ? merged[sessionName] : {}),
+        ...(enrollment && typeof enrollment === "object" ? enrollment : {})
+      };
+    });
+  });
+  return merged;
+}
+
 function mergeStudentRecord(existing = {}, incoming = {}) {
   const existingTime = getRecordUpdatedTime(existing);
   const incomingTime = getRecordUpdatedTime(incoming);
+  let merged;
   if (existingTime || incomingTime) {
     const newer = incomingTime >= existingTime ? incoming : existing;
     const older = newer === incoming ? existing : incoming;
-    return {...older, ...newer};
+    merged = {...older, ...newer};
+  } else {
+    merged = {...existing, ...incoming};
+    merged.otherServices = mergeStudentServicesForLegacyConflict(existing, incoming);
+    merged.transportRequired = merged.otherServices.includes("Transport") && !merged.otherServices.includes("Special/Custom");
+    if (!Number(merged.transportFee || 0)) {
+      merged.transportFee = Number(incoming.transportFee || existing.transportFee || 0);
+    }
   }
-  const merged = {...existing, ...incoming};
-  merged.otherServices = mergeStudentServicesForLegacyConflict(existing, incoming);
-  merged.transportRequired = merged.otherServices.includes("Transport") && !merged.otherServices.includes("Special/Custom");
-  if (!Number(merged.transportFee || 0)) {
-    merged.transportFee = Number(incoming.transportFee || existing.transportFee || 0);
-  }
+  const enrollments = mergeSessionEnrollments(existing.sessionEnrollments, incoming.sessionEnrollments);
+  if (Object.keys(enrollments).length) merged.sessionEnrollments = enrollments;
+  merged.transportMonthExtras = mergeTransportMonthExtras(existing.transportMonthExtras, incoming.transportMonthExtras);
   return merged;
 }
 
@@ -994,6 +1061,23 @@ function getNextAvailableReceiptForMerge(session = activeSession, usedReceipts =
   return candidate;
 }
 
+function rememberServerCollectedPayments(remoteCollected = {}) {
+  Object.keys(serverCollectedPayments).forEach(session => delete serverCollectedPayments[session]);
+  Object.entries(remoteCollected && typeof remoteCollected === "object" ? remoteCollected : {}).forEach(([session, rows]) => {
+    if (!rows || typeof rows !== "object") return;
+    serverCollectedPayments[session] = {};
+    Object.entries(rows).forEach(([admissionNo, payments]) => {
+      serverCollectedPayments[session][admissionNo] = Array.isArray(payments) ? payments.slice() : [];
+    });
+  });
+}
+
+function getDailyCollectionSessionPayments() {
+  const serverSession = serverCollectedPayments[activeSession];
+  if (serverSession && Object.keys(serverSession).length) return serverSession;
+  return collectedPayments[activeSession] || {};
+}
+
 function mergeCollectedPayments(remoteCollected = {}, localCollected = {}, deletedMap = {}) {
   const merged = {};
   const sessions = new Set([...Object.keys(remoteCollected || {}), ...Object.keys(localCollected || {})]);
@@ -1039,7 +1123,7 @@ function mergeCollectedPayments(remoteCollected = {}, localCollected = {}, delet
       merged[session][admissionNo] = mergePaymentList(liveRemotePayments, prepareLocalPayments(admissionNo, liveLocalPayments));
     });
   });
-  return merged;
+  return collapseCollectedPaymentKeys(merged);
 }
 
 function pruneDeletedCollectedPayments(targetCollected = collectedPayments, deletedMap = deletedPaymentReceipts) {
@@ -1261,6 +1345,32 @@ function mergeClassTimetableEntries(remoteEntries = [], localEntries = [], delet
   );
 }
 
+function mergeHomeworkRecords(remoteState = {}, localState = {}) {
+  const deleted = {
+    ...(remoteState.deletedHomeworkIds || {}),
+    ...(localState.deletedHomeworkIds || {})
+  };
+  const seen = new Set();
+  const kept = [];
+  for (const item of localState.homework || []) {
+    if (!item || typeof item !== "object") continue;
+    const ident = String(item.id || "").trim();
+    if (ident && deleted[ident]) continue;
+    if (ident && seen.has(ident)) continue;
+    if (ident) seen.add(ident);
+    kept.push(item);
+  }
+  const front = [];
+  for (const item of remoteState.homework || []) {
+    if (!item || typeof item !== "object") continue;
+    const ident = String(item.id || "").trim();
+    if (!ident || seen.has(ident) || deleted[ident]) continue;
+    seen.add(ident);
+    front.push(item);
+  }
+  return {homework: [...front, ...kept], deletedHomeworkIds: deleted};
+}
+
 function mergeStateSnapshots(remoteState = {}, localState = {}) {
   const merged = {...remoteState, ...localState};
   merged.deletedStudents = getDeletedStudentMap(remoteState.deletedStudents, localState.deletedStudents);
@@ -1323,6 +1433,10 @@ function mergeStateSnapshots(remoteState = {}, localState = {}) {
   merged.deletedPaymentReceipts = getDeletedPaymentReceiptMap(remoteState.deletedPaymentReceipts, localState.deletedPaymentReceipts);
   merged.collectedPayments = mergeCollectedPayments(remoteState.collectedPayments || {}, localState.collectedPayments || {}, merged.deletedPaymentReceipts);
   merged.financeSessions = mergeFinanceSessions(remoteState.financeSessions || {}, localState.financeSessions || {});
+  Object.assign(merged, pickActiveSessionFields(localState, remoteState));
+  const homeworkMerge = mergeHomeworkRecords(remoteState, localState);
+  merged.homework = homeworkMerge.homework;
+  merged.deletedHomeworkIds = homeworkMerge.deletedHomeworkIds;
   return merged;
 }
 
@@ -1390,7 +1504,8 @@ function mergeSetupSafeState(backendState = {}, localSnapshot = {}) {
     financeSessions: mergeFinanceSessions(backendState.financeSessions || {}, localSnapshot.financeSessions || {}),
     deletedPaymentReceipts: deletedMap,
     collectedPayments: mergeCollectedPayments(backendState.collectedPayments || {}, localSnapshot.collectedPayments || {}, deletedMap),
-    receiptSerial: Math.max(Number(backendState.receiptSerial || 0), Number(localSnapshot.receiptSerial || 0))
+    receiptSerial: Math.max(Number(backendState.receiptSerial || 0), Number(localSnapshot.receiptSerial || 0)),
+    ...pickActiveSessionFields(localSnapshot, backendState)
   };
 }
 
@@ -1430,39 +1545,35 @@ function canApplyBackendSaveResult() {
 }
 
 async function putBackendState(snapshot, allowMergeRetry = true) {
-  const response = await backendFetch("/api/state", {
-    method: "PUT",
-    headers: backendHeaders({"Content-Type": "application/json"}),
-    body: JSON.stringify({state: snapshot, base_updated_at: backendLastUpdatedAt || ""})
-  });
-  if (response.status === 409 && allowMergeRetry) {
-    const conflict = await response.json().catch(() => ({}));
-    const mergedState = mergeStateSnapshots(conflict?.state || {}, snapshot);
-    backendLastUpdatedAt = conflict?.updated_at || backendLastUpdatedAt;
-    if (canApplyBackendSaveResult()) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedState));
-      applySavedState(mergedState);
-    }
-    const retryResponse = await backendFetch("/api/state", {
+  let attemptSnapshot = snapshot;
+  let attempts = 0;
+  while (attempts < 4) {
+    attempts += 1;
+    const response = await backendFetch("/api/state", {
       method: "PUT",
       headers: backendHeaders({"Content-Type": "application/json"}),
-      body: JSON.stringify({state: mergedState, base_updated_at: backendLastUpdatedAt || ""})
+      body: JSON.stringify({state: attemptSnapshot, base_updated_at: backendLastUpdatedAt || ""})
     });
-    if (!retryResponse.ok) throw new Error(`Backend merge save failed ${retryResponse.status}`);
-    const retryResult = await retryResponse.json().catch(() => ({}));
-    if (retryResult?.state && typeof retryResult.state === "object" && canApplyBackendSaveResult()) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(retryResult.state));
-      applySavedState(retryResult.state);
+    if (response.status === 409 && allowMergeRetry) {
+      const conflict = await response.json().catch(() => ({}));
+      attemptSnapshot = mergeStateSnapshots(conflict?.state || {}, attemptSnapshot);
+      backendLastUpdatedAt = conflict?.updated_at || backendLastUpdatedAt;
+      if (canApplyBackendSaveResult()) {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(attemptSnapshot));
+        applySavedState(attemptSnapshot);
+      }
+      continue;
     }
-    return retryResult;
+    if (!response.ok) throw new Error(`Backend save failed ${response.status}`);
+    const result = await response.json().catch(() => ({}));
+    if (result?.updated_at) backendLastUpdatedAt = result.updated_at;
+    if (result?.state && typeof result.state === "object" && canApplyBackendSaveResult()) {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(result.state));
+      applySavedState(result.state);
+    }
+    return result;
   }
-  if (!response.ok) throw new Error(`Backend save failed ${response.status}`);
-  const result = await response.json().catch(() => ({}));
-  if (result?.state && typeof result.state === "object" && canApplyBackendSaveResult()) {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(result.state));
-    applySavedState(result.state);
-  }
-  return result;
+  throw new Error("Backend merge save failed after conflict retries");
 }
 
 function storePendingBackendSnapshot(snapshot = getAppStateSnapshot()) {
@@ -1602,6 +1713,7 @@ async function processBackendSaveQueue() {
     }
     const result = await putBackendState(snapshot);
     markBackendOnline();
+    backendSaveRetryCount = 0;
     if (result?.updated_at) backendLastUpdatedAt = result.updated_at;
     backendLastLocalSaveAt = Date.now();
     if (!backendQueuedSnapshot) localStorage.removeItem(BACKEND_PENDING_STATE_KEY);
@@ -1612,20 +1724,24 @@ async function processBackendSaveQueue() {
     }
   } catch (error) {
     markBackendConnectionIssue();
-    if (!backendQueuedSnapshot) {
+    backendSaveRetryCount += 1;
+    if (backendSaveRetryCount <= BACKEND_SAVE_MAX_RETRIES && !backendQueuedSnapshot) {
       backendQueuedSnapshot = snapshot;
       backendQueuedRollbackRawState = rollbackRawState;
       storePendingBackendSnapshot(snapshot);
+      scheduleBackendReconnect();
+      finishTransportBackendSave("error", "Backend save pending. Server sync will retry automatically.");
+      showToast("Saved locally. Server sync will retry automatically.", "warning", 6000);
+    } else {
+      backendQueuedSnapshot = null;
+      backendQueuedRollbackRawState = "";
+      localStorage.removeItem(BACKEND_PENDING_STATE_KEY);
+      backendSaveRetryCount = 0;
+      finishTransportBackendSave("error", "Backend save paused after repeated conflicts. Refresh and try again.");
+      showToast("Could not sync to server. Please hard refresh, then save again.", "error", 7000);
+      setTopbarSaveStatus("saved");
     }
-    scheduleBackendReconnect();
-    finishTransportBackendSave("error", "Backend save pending. Server sync will retry automatically.");
-    showToast("Saved locally. Server sync will retry automatically.", "warning", 6000);
-    console.warn(
-      backendQueuedSnapshot
-        ? "Backend save failed; latest queued change will retry."
-        : "Backend save failed; local change rolled back.",
-      error
-    );
+    console.warn("Backend save failed.", error);
   } finally {
     backendSaveInFlight = false;
     if (backendQueuedSnapshot) {
@@ -1677,6 +1793,7 @@ function applySavedState(saved = {}) {
     }
     if (Array.isArray(saved.students)) {
       students.splice(0, students.length, ...filterDeletedStudents(saved.students, deletedStudents));
+      migrateAllStudentSessionEnrollments();
     }
     if (saved.financeSessions && typeof saved.financeSessions === "object") {
       Object.keys(financeSessions).forEach(session => delete financeSessions[session]);
@@ -1685,6 +1802,7 @@ function applySavedState(saved = {}) {
     if (saved.collectedPayments && typeof saved.collectedPayments === "object") {
       Object.keys(collectedPayments).forEach(session => delete collectedPayments[session]);
       Object.assign(collectedPayments, saved.collectedPayments);
+      collapseCollectedPaymentKeys(collectedPayments);
     }
     if (saved.deletedPaymentReceipts && typeof saved.deletedPaymentReceipts === "object") {
       Object.keys(deletedPaymentReceipts).forEach(session => delete deletedPaymentReceipts[session]);
@@ -1716,6 +1834,10 @@ function applySavedState(saved = {}) {
     if (Array.isArray(saved.homework)) {
       homework.splice(0, homework.length, ...saved.homework);
       pruneExpiredHomeworkAttachments();
+    }
+    Object.keys(deletedHomeworkIds).forEach(key => delete deletedHomeworkIds[key]);
+    if (saved.deletedHomeworkIds && typeof saved.deletedHomeworkIds === "object" && !Array.isArray(saved.deletedHomeworkIds)) {
+      Object.assign(deletedHomeworkIds, saved.deletedHomeworkIds);
     }
     if (Array.isArray(saved.homeworkDoubts)) {
       homeworkDoubts.splice(0, homeworkDoubts.length, ...saved.homeworkDoubts);
@@ -1876,8 +1998,13 @@ function applySavedState(saved = {}) {
     if (saved.tuitionFineSetup && typeof saved.tuitionFineSetup === "object") {
       Object.assign(tuitionFineSetup, DEFAULT_TUITION_FINE_SETUP, saved.tuitionFineSetup);
     }
-    if (saved.activeSession && financeSessions[saved.activeSession]) {
-      activeSession = saved.activeSession;
+    const sessionChoice = activeSessionChoice(
+      {activeSession, activeSessionTouchedAt},
+      {activeSession: saved.activeSession, activeSessionTouchedAt: saved.activeSessionTouchedAt}
+    );
+    if (sessionChoice.activeSession && financeSessions[sessionChoice.activeSession]) {
+      activeSession = sessionChoice.activeSession;
+      activeSessionTouchedAt = sessionChoice.activeSessionTouchedAt || "";
     }
     if (saved.transportVillageDistances && typeof saved.transportVillageDistances === "object") {
       Object.assign(transportVillageDistances, saved.transportVillageDistances);
@@ -1964,6 +2091,7 @@ function applyProductionCleanSeedOnce() {
   teacherAdvisories.splice(0, teacherAdvisories.length);
   homework.splice(0, homework.length);
   homeworkDoubts.splice(0, homeworkDoubts.length);
+  Object.keys(deletedHomeworkIds).forEach(key => delete deletedHomeworkIds[key]);
   admissionEnquiries.splice(0, admissionEnquiries.length);
   complaintRecords.splice(0, complaintRecords.length);
   mobileAppActivity.splice(0, mobileAppActivity.length);
@@ -2408,6 +2536,7 @@ function renderActiveView(viewName = document.querySelector(".view.active")?.id 
     return;
   }
   if (viewName === "students") renderStudents();
+  if (viewName === "promoteStudents") renderPromoteStudents();
   if (viewName === "studentAbsence") renderStudentAbsence();
   if (viewName === "studentAdmission") {
     renderAdmissionVillageTownOptions();
@@ -2433,6 +2562,10 @@ function renderActiveView(viewName = document.querySelector(".view.active")?.id 
   if (viewName === "cashBook") renderCashBook();
   if (viewName === "bankReconciliation") renderBankReconciliation([]);
   if (viewName === "dueFeesSearch") renderDueFeesSearch();
+  if (viewName === "dayBoarders") renderDayBoarders();
+  if (viewName === "roboticsStudents") renderRoboticsStudents();
+  if (viewName === "tuitionFeeStudents") renderTuitionFeeStudents();
+  if (viewName === "transportFeeStudents") renderTransportFeeStudents();
   if (viewName === "upiPaymentVerification") renderUpiPaymentVerification();
   if (viewName === "feeMaster") renderFeeMaster();
   if (viewName === "feeGroup") renderFeeGroups();
@@ -2449,6 +2582,7 @@ function renderActiveView(viewName = document.querySelector(".view.active")?.id 
   if (viewName === "nonTransportStudents") renderNonTransportStudents();
   if (viewName === "smartBusTracking") renderSmartBusTracking();
   if (viewName === "staffDetails") renderStaffDetails();
+  if (viewName === "disabledStaff") renderDisabledStaff();
   if (viewName === "department") renderHrSetup();
   if (viewName === "staffAttendance") renderStaffAttendance();
   if (viewName === "approveLeave") renderLeaveApprovalRequests();
@@ -2799,7 +2933,7 @@ function openStudentEditForm(admissionNo, focusSection = "") {
   renderAdmissionSectionOptions();
   renderAdmissionStudentTypeOptions(student.studentType || "New Student");
   renderAdmissionVillageTownOptions(student.villageTown || "");
-  const {klass, section} = splitStudentClassSection(student.klass || "");
+  const {klass, section} = splitStudentClassSection(getStudentSessionEnrollment(student, activeSession)?.klass || student.klass || "");
   setSelectValue(admissionForm.elements.klass, klass || "");
   setSelectValue(admissionForm.elements.section, section || "");
   setSelectValue(admissionForm.elements.studentType, student.studentType || "New Student");
@@ -2889,13 +3023,148 @@ function isStudentDisabled(student) {
   return Boolean(student && student.disabled);
 }
 
+function getStudentSessionOriginLabel(origin = "") {
+  const value = String(origin || "").trim().toLowerCase();
+  if (value === "promoted") return "Promoted";
+  if (value === "admission") return "New Admission";
+  return "Existing";
+}
+
+function getLegacyHomeSession() {
+  return financeSessions["2026-27"] ? "2026-27" : (Object.keys(financeSessions)[0] || "2026-27");
+}
+
+function inferStudentHomeSession(student = {}) {
+  return getLegacyHomeSession();
+}
+
+function hasExplicitLaterSessionPlacement(student = {}, afterSession = getLegacyHomeSession()) {
+  const enrollments = student?.sessionEnrollments;
+  if (!enrollments || typeof enrollments !== "object") return false;
+  return Object.entries(enrollments).some(([session, enrollment]) => {
+    if (String(session || "") <= String(afterSession || "")) return false;
+    const origin = String(enrollment?.origin || "").trim().toLowerCase();
+    return origin === "admission" || origin === "promoted";
+  });
+}
+
+function getStudentSessionEnrollment(student = {}, session = activeSession) {
+  const enrollments = student?.sessionEnrollments;
+  if (!enrollments || typeof enrollments !== "object") return null;
+  const match = enrollments[session];
+  return match && typeof match === "object" ? match : null;
+}
+
+function isStudentEnrolledInSession(student = {}, session = activeSession) {
+  if (getStudentSessionEnrollment(student, session)) return true;
+  const homeSession = getLegacyHomeSession();
+  if (session === homeSession && !hasExplicitLaterSessionPlacement(student, homeSession)) return true;
+  return false;
+}
+
+function enrollStudentInSession(student, session, details = {}) {
+  if (!student || !session) return student;
+  if (!student.sessionEnrollments || typeof student.sessionEnrollments !== "object") {
+    student.sessionEnrollments = {};
+  }
+  const previous = getStudentSessionEnrollment(student, session) || {};
+  student.sessionEnrollments[session] = {
+    klass: details.klass ?? previous.klass ?? student.klass ?? "",
+    studentType: details.studentType ?? previous.studentType ?? student.studentType ?? "New Student",
+    origin: details.origin ?? previous.origin ?? "admission",
+    fromSession: details.fromSession ?? previous.fromSession ?? "",
+    enrolledAt: previous.enrolledAt || details.enrolledAt || new Date().toISOString()
+  };
+  return student;
+}
+
+function ensureStudentEnrollmentsMigrated(student) {
+  if (!student || typeof student !== "object") return false;
+  if (student.sessionEnrollments && Object.keys(student.sessionEnrollments).length) return false;
+  enrollStudentInSession(student, inferStudentHomeSession(student), {
+    klass: student.klass || "",
+    studentType: student.studentType || "New Student",
+    origin: "existing"
+  });
+  return true;
+}
+
+function migrateAllStudentSessionEnrollments() {
+  let changed = false;
+  students.forEach(student => {
+    if (ensureStudentEnrollmentsMigrated(student)) changed = true;
+  });
+  return changed;
+}
+
+function overlaySessionStudent(student, session = activeSession) {
+  const enrollment = getStudentSessionEnrollment(student, session);
+  if (!enrollment) {
+    if (session === getLegacyHomeSession()) {
+      return {
+        ...student,
+        sessionOrigin: "existing",
+        enrolledSession: session
+      };
+    }
+    return student;
+  }
+  return {
+    ...student,
+    klass: enrollment.klass || student.klass || "",
+    studentType: enrollment.studentType || student.studentType || "New Student",
+    sessionOrigin: enrollment.origin || "existing",
+    enrolledSession: session
+  };
+}
+
+function getSessionStudents(session = activeSession) {
+  migrateAllStudentSessionEnrollments();
+  return students
+    .filter(student => isStudentEnrolledInSession(student, session))
+    .map(student => overlaySessionStudent(student, session));
+}
+
 function getActiveStudents() {
-  return students.filter(student => !isStudentDisabled(student));
+  return getSessionStudents(activeSession).filter(student => !isStudentDisabled(student));
+}
+
+function getSessionRosterCounts(session = activeSession) {
+  const sessionStudents = getSessionStudents(session).filter(student => !isStudentDisabled(student));
+  return {
+    total: sessionStudents.length,
+    newAdmission: sessionStudents.filter(student => student.sessionOrigin === "admission").length,
+    promoted: sessionStudents.filter(student => student.sessionOrigin === "promoted").length,
+    existing: sessionStudents.filter(student => student.sessionOrigin !== "admission" && student.sessionOrigin !== "promoted").length
+  };
+}
+
+function getNextFinanceSessionName(session = activeSession) {
+  const names = Object.keys(financeSessions);
+  const index = names.indexOf(session);
+  if (index >= 0 && index < names.length - 1) return names[index + 1];
+  const {startYear, endYear} = getSessionYears();
+  return `${startYear + 1}-${String(endYear + 1).slice(-2)}`;
+}
+
+function getPreviousFinanceSessionName(session = activeSession) {
+  const names = Object.keys(financeSessions);
+  const index = names.indexOf(session);
+  if (index > 0) return names[index - 1];
+  return names[0] || session;
+}
+
+function getNextClassName(klassName = "") {
+  const classes = getAdmissionClassOptions();
+  const index = classes.findIndex(item => String(item).trim().toLowerCase() === String(klassName || "").trim().toLowerCase());
+  if (index >= 0 && index < classes.length - 1) return classes[index + 1];
+  return klassName || "";
 }
 
 function findActiveStudentByAdmissionNo(admissionNo) {
   const student = findStudentByAdmissionNo(admissionNo);
-  return isStudentDisabled(student) ? null : student;
+  if (!student || isStudentDisabled(student) || !isStudentEnrolledInSession(student, activeSession)) return null;
+  return overlaySessionStudent(student, activeSession);
 }
 
 function findActiveStudentByAdmissionOrName(value) {
@@ -3564,6 +3833,12 @@ function renderStudents() {
     return matchesSearch && matchesClass;
   });
 
+  const rosterCounts = getSessionRosterCounts(activeSession);
+  const studentRosterNote = document.getElementById("studentSessionRosterNote");
+  if (studentRosterNote) {
+    studentRosterNote.textContent = `Session ${activeSession}: ${rosterCounts.total} students | New admission ${rosterCounts.newAdmission} | Promoted ${rosterCounts.promoted}`;
+  }
+
   document.getElementById("studentTable").innerHTML = filtered.map(student => `
     ${(() => {
       const classInfo = splitStudentClassSection(student.klass || "");
@@ -3575,6 +3850,7 @@ function renderStudents() {
       <td><button class="student-name-link" type="button" data-open-fee-book="${admissionAttr}"><strong>${escapeHtml(student.name || "-")}</strong></button></td>
       <td>${escapeHtml(classInfo.klass || "-")}</td>
       <td>${escapeHtml(classInfo.section || "-")}</td>
+      <td>${escapeHtml(getStudentSessionOriginLabel(student.sessionOrigin))}</td>
       <td>${escapeHtml(getStudentGuardianName(student) || "-")}</td>
       <td>${escapeHtml(getStudentContactMobile(student) || "-")}</td>
       <td>
@@ -3596,7 +3872,7 @@ function renderStudents() {
     </tr>
       `;
     })()}
-  `).join("") || `<tr><td colspan="7">No matching students found.</td></tr>`;
+  `).join("") || `<tr><td colspan="8">No students in session ${escapeHtml(activeSession)}. Admit new students here or promote from the previous session.</td></tr>`;
 
   document.getElementById("studentCount").textContent = getActiveStudents().length.toLocaleString("en-IN");
   renderClassSectionReport();
@@ -3618,6 +3894,140 @@ function focusReturnedStudentRow() {
     row.classList.add("student-return-highlight-pulse");
     setTimeout(() => row.classList.remove("student-return-highlight-pulse"), 1600);
   }, 80);
+}
+
+function getPromoteFromSession() {
+  return document.getElementById("promoteFromSession")?.value || getPreviousFinanceSessionName(activeSession);
+}
+
+function getPromoteToSession() {
+  return document.getElementById("promoteToSession")?.value || activeSession;
+}
+
+function getPromotableStudents(fromSession = getPromoteFromSession(), toSession = getPromoteToSession()) {
+  migrateAllStudentSessionEnrollments();
+  return getSessionStudents(fromSession)
+    .filter(student => !isStudentDisabled(student) && !isStudentEnrolledInSession(student, toSession));
+}
+
+function renderPromoteSessionOptions() {
+  const fromSelect = document.getElementById("promoteFromSession");
+  const toSelect = document.getElementById("promoteToSession");
+  if (!fromSelect || !toSelect) return;
+  const sessions = Object.keys(financeSessions);
+  const fromValue = fromSelect.value || getPreviousFinanceSessionName(activeSession);
+  const toValue = toSelect.value || activeSession;
+  fromSelect.innerHTML = sessions.map(session => `<option value="${escapeHtml(session)}">${escapeHtml(session)}</option>`).join("");
+  toSelect.innerHTML = sessions.map(session => `<option value="${escapeHtml(session)}">${escapeHtml(session)}</option>`).join("");
+  fromSelect.value = sessions.includes(fromValue) ? fromValue : (getPreviousFinanceSessionName(activeSession) || sessions[0] || "");
+  toSelect.value = sessions.includes(toValue) ? toValue : (activeSession || sessions[sessions.length - 1] || "");
+}
+
+function renderPromoteClassFilter() {
+  const select = document.getElementById("promoteClassFilter");
+  if (!select) return;
+  const current = select.value;
+  const classes = [...new Set(getPromotableStudents().map(student => splitStudentClassSection(student.klass || "").klass).filter(Boolean))]
+    .sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+  select.innerHTML = `<option value="">All Classes</option>${classes.map(className => `<option value="${escapeHtml(className)}">${escapeHtml(className)}</option>`).join("")}`;
+  if (current && classes.includes(current)) select.value = current;
+}
+
+function renderPromoteStudents() {
+  const rows = document.getElementById("promoteStudentRows");
+  if (!rows) return;
+  renderPromoteSessionOptions();
+  renderPromoteClassFilter();
+  const fromSession = getPromoteFromSession();
+  const toSession = getPromoteToSession();
+  const selectedClass = String(document.getElementById("promoteClassFilter")?.value || "").trim();
+  const classOptions = getAdmissionClassOptions();
+  const note = document.getElementById("promoteStudentsNote");
+  const roster = getSessionRosterCounts(toSession);
+  if (note) {
+    note.textContent = fromSession === toSession
+      ? "Choose a different From and To session. Students already in the destination session are hidden."
+      : `From ${fromSession} → ${toSession}. Destination now has ${roster.total} students (${roster.newAdmission} new admission, ${roster.promoted} promoted).`;
+  }
+  if (fromSession === toSession) {
+    rows.innerHTML = `<tr><td colspan="6">Select a previous session in From and ${escapeHtml(toSession)} in To, then promote.</td></tr>`;
+    return;
+  }
+  const visible = getPromotableStudents(fromSession, toSession).filter(student => {
+    const {klass} = splitStudentClassSection(student.klass || "");
+    return !selectedClass || klass === selectedClass;
+  });
+  rows.innerHTML = visible.map(student => {
+    const classInfo = splitStudentClassSection(student.klass || "");
+    const nextClass = getNextClassName(classInfo.klass);
+    const admissionAttr = escapeHtml(student.admissionNo || "");
+    return `
+      <tr>
+        <td><input type="checkbox" data-promote-admission="${admissionAttr}" aria-label="Promote ${escapeHtml(student.name || "student")}" /></td>
+        <td>${escapeHtml(student.admissionNo || "-")}</td>
+        <td><strong>${escapeHtml(student.name || "-")}</strong></td>
+        <td>${escapeHtml(student.klass || "-")}</td>
+        <td>
+          <select data-promote-next-class="${admissionAttr}" aria-label="Next class for ${escapeHtml(student.name || "student")}">
+            ${classOptions.map(className => `<option value="${escapeHtml(className)}" ${className === nextClass ? "selected" : ""}>${escapeHtml(className)}</option>`).join("")}
+          </select>
+        </td>
+        <td>${escapeHtml(getStudentSessionOriginLabel(student.sessionOrigin))}</td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="6">No students left to promote from ${escapeHtml(fromSession)} to ${escapeHtml(toSession)}.</td></tr>`;
+  const selectAll = document.getElementById("promoteSelectAll");
+  if (selectAll) selectAll.checked = false;
+}
+
+function promoteSelectedStudents() {
+  const fromSession = getPromoteFromSession();
+  const toSession = getPromoteToSession();
+  if (!fromSession || !toSession || fromSession === toSession) {
+    showToast("Choose different From and To sessions before promoting.", "error");
+    return;
+  }
+  if (!financeSessions[toSession]) {
+    showToast(`Create session ${toSession} first.`, "error");
+    return;
+  }
+  const selected = [...document.querySelectorAll("[data-promote-admission]:checked")];
+  if (!selected.length) {
+    showToast("Select at least one student to promote.");
+    return;
+  }
+  let promoted = 0;
+  selected.forEach(input => {
+    const admissionNo = input.dataset.promoteAdmission || "";
+    const student = findStudentByAdmissionNo(admissionNo);
+    if (!student || isStudentDisabled(student) || isStudentEnrolledInSession(student, toSession)) return;
+    const currentClass = splitStudentClassSection(getStudentSessionEnrollment(student, fromSession)?.klass || student.klass || "");
+    const nextClassName = [...document.querySelectorAll("[data-promote-next-class]")]
+      .find(select => normalizeAdmissionNo(select.dataset.promoteNextClass) === normalizeAdmissionNo(student.admissionNo || ""))
+      ?.value || getNextClassName(currentClass.klass);
+    const nextKlass = `${nextClassName} ${currentClass.section}`.trim();
+    enrollStudentInSession(student, toSession, {
+      klass: nextKlass,
+      studentType: "Promoted Student",
+      origin: "promoted",
+      fromSession
+    });
+    student.klass = nextKlass;
+    student.studentType = "Promoted Student";
+    student.updatedAt = new Date().toISOString();
+    promoted += 1;
+  });
+  if (!promoted) {
+    showToast("No eligible students were promoted.");
+    return;
+  }
+  saveAppState();
+  renderPromoteStudents();
+  renderStudents();
+  renderFeeBookStudentOptions();
+  renderDueFeesSearch();
+  renderFinanceSession();
+  showToast(`${promoted} student${promoted === 1 ? "" : "s"} promoted to ${toSession}.`);
 }
 
 function renderStudentClassFilter() {
@@ -3663,6 +4073,13 @@ function renderClassSectionReport() {
       </td>
     </tr>
   `).join("") || `<tr><td colspan="4">No class and section report available yet.</td></tr>`;
+  renderStudentReportTotalsRow("classSectionReportTotals", groups.length ? `
+    <tr class="report-totals-row">
+      <td colspan="2">Total</td>
+      <td>${total}</td>
+      <td></td>
+    </tr>
+  ` : "");
 }
 
 function getGenderCount(groupStudents, genderName) {
@@ -3677,14 +4094,25 @@ function formatGenderRatio(boys, girls) {
   return `${boys} : ${girls} (${boyPercent}% boys, ${girlPercent}% girls)`;
 }
 
+function renderStudentReportTotalsRow(totalsId, html) {
+  const totals = document.getElementById(totalsId);
+  if (totals) totals.innerHTML = html;
+}
+
 function renderStudentGenderRatioReport() {
   const rows = document.getElementById("studentGenderRatioRows");
   if (!rows) return;
   const groups = getClassSectionGroups();
+  let boysTotal = 0;
+  let girlsTotal = 0;
+  let studentTotal = 0;
   rows.innerHTML = groups.map(group => {
     const boys = getGenderCount(group.students, "male");
     const girls = getGenderCount(group.students, "female");
     const total = group.students.length;
+    boysTotal += boys;
+    girlsTotal += girls;
+    studentTotal += total;
     return `
       <tr>
         <td><strong>${escapeHtml(group.klass)}</strong></td>
@@ -3695,6 +4123,15 @@ function renderStudentGenderRatioReport() {
       </tr>
     `;
   }).join("") || `<tr><td colspan="5">No gender ratio report available yet.</td></tr>`;
+  renderStudentReportTotalsRow("studentGenderRatioTotals", groups.length ? `
+    <tr class="report-totals-row">
+      <td>Total</td>
+      <td>${boysTotal}</td>
+      <td>${girlsTotal}</td>
+      <td>${studentTotal}</td>
+      <td><span class="gender-ratio-chip">${escapeHtml(formatGenderRatio(boysTotal, girlsTotal))}</span></td>
+    </tr>
+  ` : "");
 }
 
 function getAssignedTeacherCountForClass(classSection) {
@@ -3713,9 +4150,13 @@ function renderStudentTeacherRatioReport() {
   const rows = document.getElementById("studentTeacherRatioRows");
   if (!rows) return;
   const groups = getClassSectionGroups();
+  let studentsTotal = 0;
+  let teachersTotal = 0;
   rows.innerHTML = groups.map(group => {
     const studentsCount = group.students.length;
     const teachersCount = getAssignedTeacherCountForClass(group.klass);
+    studentsTotal += studentsCount;
+    teachersTotal += teachersCount;
     return `
       <tr>
         <td><strong>${escapeHtml(group.klass)}</strong></td>
@@ -3725,15 +4166,46 @@ function renderStudentTeacherRatioReport() {
       </tr>
     `;
   }).join("") || `<tr><td colspan="4">No student teacher ratio report available yet.</td></tr>`;
+  renderStudentReportTotalsRow("studentTeacherRatioTotals", groups.length ? `
+    <tr class="report-totals-row">
+      <td>Total</td>
+      <td>${studentsTotal}</td>
+      <td>${teachersTotal}</td>
+      <td><span class="teacher-ratio-chip">${escapeHtml(formatStudentTeacherRatio(studentsTotal, teachersTotal))}</span></td>
+    </tr>
+  ` : "");
+}
+
+function getDailyCollectionReceiptKey(payment = {}) {
+  return String(payment.receipt || "").trim();
+}
+
+function isDailyCollectionReceiptBacked(payment = {}) {
+  const receipt = getDailyCollectionReceiptKey(payment);
+  if (!receipt || receipt === "-") return false;
+  return /^ANPS\/\d{4}-\d+$/i.test(receipt);
+}
+
+function getDailyCollectionPaymentDedupeKey(admissionNo = "", payment = {}, dateLabel = "") {
+  const receiptKey = getDailyCollectionReceiptKey(payment).toLowerCase();
+  const dayKey = String(dateLabel || formatDateDDMMYYYY(payment.date) || "").trim();
+  return `${receiptKey}|${dayKey}`;
 }
 
 function getDailyCollectionReportRows() {
-  const sessionPayments = collectedPayments[activeSession] || {};
+  const sessionPayments = getDailyCollectionSessionPayments();
   const dailyMap = new Map();
+  const seenPaymentLines = new Set();
   Object.entries(sessionPayments).forEach(([admissionNo, payments]) => {
     const student = findStudentByAdmissionNo(admissionNo);
+    const displayAdmissionNo = student?.admissionNo || String(admissionNo || "").replace(/\s*\/\s*/g, "/");
     (payments || []).forEach(payment => {
+      if (!isDailyCollectionReceiptBacked(payment)) return;
+      if (isPaymentReceiptDeleted(deletedPaymentReceipts, activeSession, admissionNo, payment.receipt)) return;
       const dateLabel = formatDateDDMMYYYY(payment.date);
+      const dedupeKey = getDailyCollectionPaymentDedupeKey(admissionNo, payment, dateLabel);
+      if (seenPaymentLines.has(dedupeKey)) return;
+      seenPaymentLines.add(dedupeKey);
       if (!dailyMap.has(dateLabel)) {
         dailyMap.set(dateLabel, {
           date: dateLabel,
@@ -3760,10 +4232,10 @@ function getDailyCollectionReportRows() {
       const total = Math.max(grossTotal - discount, 0);
       const split = getPaymentSplitForAmount(payment, total);
       row.receipts.add(payment.receipt || "-");
-      row.students.add(student?.name || admissionNo || "-");
+      row.students.add(student?.name || displayAdmissionNo || "-");
       row.roles.add(payment.by || payment.entryRole || payment.role || "-");
       row.details.push({
-        admissionNo,
+        admissionNo: displayAdmissionNo,
         studentName: student?.name || "-",
         receipt: payment.receipt || "-",
         role: payment.by || payment.entryRole || payment.role || "-",
@@ -4655,9 +5127,9 @@ function getEntireSchoolFeesRows() {
         row.tuitionStudents += 1;
         row.tuition += Number(student.tuitionFee || 0);
       }
-      if (getSelectedMonths(student, "transportMonths").includes(month) && Number(student.transportFee || 0) > 0) {
+      if (getSelectedMonths(student, "transportMonths").includes(month) && getTransportMonthCharge(student, month) > 0) {
         row.transportStudents += 1;
-        row.transport += Number(student.transportFee || 0);
+        row.transport += getTransportMonthCharge(student, month);
       }
       if (getSelectedMonths(student, "dayBoardingMonths").includes(month)) {
         const dayBoardingAmount = Number(student.dayBoardingFee || 0) + Number(student.dayBoardingTransportFee || 0);
@@ -4862,6 +5334,61 @@ function createTimetableBuilderRow() {
   return {id: `tt-row-${Date.now()}-${Math.random().toString(16).slice(2)}`, subject: "", teacher: "", startTime: "", endTime: "", room: ""};
 }
 
+function getMondayTimetableRooms(classSection = "") {
+  const mondayEntries = classTimetableEntries
+    .filter(entry => entry.classSection === classSection && entry.day === "Monday")
+    .sort((a, b) => Number(a.period || 0) - Number(b.period || 0));
+  const roomsByPeriod = new Map();
+  const roomsByIndex = [];
+  mondayEntries.forEach((entry, index) => {
+    const room = String(entry.room || "").trim();
+    roomsByIndex[index] = room;
+    const period = Number(entry.period || 0);
+    if (period && room && !roomsByPeriod.has(period)) roomsByPeriod.set(period, room);
+  });
+  return {roomsByPeriod, roomsByIndex};
+}
+
+function fillBuilderRoomsFromMonday(classSection = "") {
+  if (!classSection || !timetableBuilderRows.length) return false;
+  const {roomsByPeriod, roomsByIndex} = getMondayTimetableRooms(classSection);
+  if (!roomsByPeriod.size && !roomsByIndex.some(Boolean)) return false;
+  const logicalPeriods = getTimetableLogicalPeriods(timetableBuilderRows);
+  let filled = false;
+  timetableBuilderRows = timetableBuilderRows.map((row, index) => {
+    if (String(row.room || "").trim()) return row;
+    const period = Number(logicalPeriods[index] || index + 1);
+    const room = roomsByPeriod.get(period) || roomsByIndex[index] || "";
+    if (!room) return row;
+    filled = true;
+    return {...row, room};
+  });
+  return filled;
+}
+
+function fillSavedOtherDayRoomsFromMonday(classSection = "") {
+  if (!classSection) return 0;
+  const {roomsByPeriod, roomsByIndex} = getMondayTimetableRooms(classSection);
+  if (!roomsByPeriod.size && !roomsByIndex.some(Boolean)) return 0;
+  const otherDays = ["Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  let updated = 0;
+  otherDays.forEach(day => {
+    const dayEntries = classTimetableEntries
+      .filter(entry => entry.classSection === classSection && entry.day === day)
+      .sort((a, b) => Number(a.period || 0) - Number(b.period || 0));
+    dayEntries.forEach((entry, index) => {
+      if (String(entry.room || "").trim()) return;
+      const period = Number(entry.period || 0);
+      const room = (period && roomsByPeriod.get(period)) || roomsByIndex[index] || "";
+      if (!room) return;
+      entry.room = room;
+      entry.updatedAt = new Date().toISOString();
+      updated += 1;
+    });
+  });
+  return updated;
+}
+
 function getParallelLanguageGroup(row = {}) {
   const subject = normalizeText(row.subject || row.entryType || "").toLowerCase();
   const isLanguage = subject.includes("language") || subject.includes("laguage");
@@ -5047,10 +5574,16 @@ function applyTimetableQuickParameters(options = {}) {
   syncTimetableBuilderRowsFromDom();
   const startTime = classTimetableForm.elements.periodStartTime?.value || "";
   const duration = Number(classTimetableForm.elements.periodDuration?.value || 0);
-  const room = classTimetableForm.elements.quickRoom?.value || "";
+  const room = String(classTimetableForm.elements.quickRoom?.value || "").trim();
   const fillMode = classTimetableForm.elements.timeFillMode?.value || "blank";
   const fillBlankOnly = !options.forceOverwrite && fillMode !== "overwrite";
   if (!startTime || duration <= 0) {
+    if (room) {
+      timetableBuilderRows = timetableBuilderRows.map(row => ({...row, room: room || row.room}));
+      renderTimetableBuilderRows();
+      showToast(`Room ${room} applied to open rows.`);
+      return true;
+    }
     showToast("Period start time and duration required.");
     renderTimetableIntervalOptions();
     return false;
@@ -5144,20 +5677,22 @@ function loadTimetableBuilderForSelection(options = {}) {
     renderTimetableBuilderSavedEntries();
     return;
   }
+  const classSection = `${className} ${sectionName}`.trim();
   if (!shouldLoadExisting) {
     timetableBuilderRows = [createTimetableBuilderRow()];
     timetableIntervalMap = {};
+    if (day !== "Monday") fillBuilderRoomsFromMonday(classSection);
     renderTimetableBuilderRows();
     renderTimetableBuilderSavedEntries();
     return;
   }
-  const classSection = `${className} ${sectionName}`.trim();
   const existingEntries = classTimetableEntries
     .filter(entry => entry.classSection === classSection && entry.day === day)
     .sort((a, b) => Number(a.period || 0) - Number(b.period || 0));
   if (!existingEntries.length) {
     timetableBuilderRows = [createTimetableBuilderRow()];
     timetableIntervalMap = {};
+    if (day !== "Monday") fillBuilderRoomsFromMonday(classSection);
     renderTimetableBuilderRows();
     renderTimetableBuilderSavedEntries();
     return;
@@ -5171,6 +5706,7 @@ function loadTimetableBuilderForSelection(options = {}) {
     room: entry.room || ""
   }));
   timetableIntervalMap = {};
+  if (day !== "Monday") fillBuilderRoomsFromMonday(classSection);
   renderTimetableBuilderRows();
   renderTimetableBuilderSavedEntries();
 }
@@ -5216,6 +5752,8 @@ function renderClassTimetableOptions() {
     sectionFilter.innerHTML = `<option value="">All Sections</option>${sections.map(section => `<option value="${escapeHtml(section)}">${escapeHtml(section)}</option>`).join("")}`;
     if (selected && sections.includes(selected)) sectionFilter.value = selected;
   }
+  // Keep in-progress builder edits when options refresh (e.g. after remote sync / save).
+  syncTimetableBuilderRowsFromDom();
   renderTimetableBuilderRows();
   renderTimetableBuilderSavedEntries();
 }
@@ -5587,8 +6125,18 @@ function importStudentsExcelFile(file) {
       clearStudentDeletedMark(imported.admissionNo);
       if (existingIndex >= 0) {
         students[existingIndex] = {...students[existingIndex], ...imported};
+        enrollStudentInSession(students[existingIndex], activeSession, {
+          klass: imported.klass || students[existingIndex].klass || "",
+          studentType: imported.studentType || "New Student",
+          origin: getStudentSessionEnrollment(students[existingIndex], activeSession)?.origin || "admission"
+        });
         updated += 1;
       } else {
+        enrollStudentInSession(imported, activeSession, {
+          klass: imported.klass || "",
+          studentType: imported.studentType || "New Student",
+          origin: "admission"
+        });
         students.unshift(imported);
         added += 1;
       }
@@ -6933,24 +7481,39 @@ function getRunningAcademicMonth() {
   return ACADEMIC_MONTHS[getAcademicMonthIndexForDate(new Date())] || ACADEMIC_MONTHS[0];
 }
 
-function getDashboardRunningMonthDueSummary(month = getRunningAcademicMonth()) {
+function getDashboardDueStudentsSummary() {
   const dueStudents = new Map();
+  const monthStudentKeys = ACADEMIC_MONTHS.reduce((map, month) => {
+    map[month] = new Set();
+    return map;
+  }, {});
+  const today = new Date();
   getActiveStudents().forEach(student => {
     const admissionKey = normalizeAdmissionNo(student.admissionNo || "");
     const key = admissionKey || `name:${String(student.name || "").trim().toLowerCase()}` || `student-${dueStudents.size}`;
-    if (dueStudents.has(key)) return;
     let studentDue = 0;
     getLedgerRows(student).forEach(row => {
-      const item = getSearchDueMonthItem(student, row, month);
-      if (!item) return;
-      studentDue += Number(item.total || 0);
+      if (!Array.isArray(row.months) || !row.months.length) return;
+      row.months.forEach(month => {
+        if (getAcademicMonthDate(month, 1) > today) return;
+        const item = getSearchDueMonthItem(student, row, month);
+        if (!item) return;
+        studentDue += Number(item.total || 0);
+        monthStudentKeys[month]?.add(key);
+      });
     });
-    if (studentDue > 0) {
-      dueStudents.set(key, studentDue);
-    }
+    if (studentDue > 0) dueStudents.set(key, studentDue);
   });
   const totalDue = [...dueStudents.values()].reduce((sum, amount) => sum + Number(amount || 0), 0);
-  return {month, studentCount: dueStudents.size, totalDue};
+  const monthBreakdown = ACADEMIC_MONTHS
+    .map(month => ({month, count: monthStudentKeys[month]?.size || 0}))
+    .filter(item => item.count > 0);
+  return {
+    studentCount: dueStudents.size,
+    totalDue,
+    monthCount: monthBreakdown.length,
+    monthBreakdown
+  };
 }
 
 function renderDashboardDueStudents() {
@@ -6958,9 +7521,11 @@ function renderDashboardDueStudents() {
   const countEl = document.getElementById("dashboardDueStudentsCount");
   const amountEl = document.getElementById("dashboardDueStudentsAmount");
   if (!monthEl || !countEl || !amountEl) return;
-  const summary = getDashboardRunningMonthDueSummary();
-  const monthDate = getAcademicMonthDate(summary.month, 1);
-  monthEl.textContent = `${summary.month} ${monthDate.getFullYear()} due summary`;
+  const summary = getDashboardDueStudentsSummary();
+  // Example: Apr-10, May-13, Jun-16 — months with zero dues stay hidden.
+  monthEl.textContent = summary.monthBreakdown.length
+    ? summary.monthBreakdown.map(item => `${item.month}-${item.count}`).join(", ")
+    : "No dues";
   countEl.textContent = summary.studentCount.toLocaleString("en-IN");
   amountEl.textContent = `Due amount ${formatRs(summary.totalDue)}`;
 }
@@ -7765,12 +8330,17 @@ function renderStaffDetailsFormOptions() {
   }
 }
 
+function isStaffDisabled(staff = {}) {
+  return String(staff.status || "").trim().toLowerCase() === "disabled";
+}
+
 function renderStaffDetails() {
   const rows = document.getElementById("staffDetailsRows");
   const summary = document.getElementById("staffSummary");
   renderStaffDetailsFormOptions();
   if (!rows) return;
-  rows.innerHTML = staffMembers.map(staff => `
+  const activeStaff = staffMembers.filter(staff => !isStaffDisabled(staff));
+  rows.innerHTML = activeStaff.map(staff => `
     <tr>
       <td><strong>${escapeHtml(staff.staffId || "-")}</strong>${staff.biometricId ? `<br><small>Bio: ${escapeHtml(staff.biometricId)}</small>` : ""}</td>
       <td>
@@ -7800,8 +8370,29 @@ function renderStaffDetails() {
         </div>
       </td>
     </tr>
-  `).join("") || `<tr><td colspan="10">No staff details entered yet.</td></tr>`;
-  if (summary) summary.textContent = `${staffMembers.length} staff saved`;
+  `).join("") || `<tr><td colspan="10">No active staff in Staff Details.</td></tr>`;
+  if (summary) summary.textContent = `${activeStaff.length} active staff`;
+}
+
+function renderDisabledStaff() {
+  const rows = document.getElementById("disabledStaffRows");
+  const summary = document.getElementById("disabledStaffSummary");
+  if (!rows) return;
+  const disabledStaff = staffMembers.filter(isStaffDisabled);
+  rows.innerHTML = disabledStaff.map(staff => `
+    <tr>
+      <td><strong>${escapeHtml(staff.staffId || "-")}</strong></td>
+      <td><strong>${escapeHtml(staff.name || "-")}</strong></td>
+      <td>${escapeHtml(staff.role || "-")}</td>
+      <td>${escapeHtml(staff.designation || "-")}</td>
+      <td>${escapeHtml(staff.department || "-")}</td>
+      <td>${escapeHtml(staff.phone || "-")}</td>
+      <td>${escapeHtml(staff.disabledAt ? formatDateDDMMYYYY(staff.disabledAt) : "-")}</td>
+      <td><span class="badge red">Disabled</span></td>
+      <td><button class="mini enable-student-action" type="button" data-enable-staff="${escapeHtml(staff.staffId || "")}">Enable</button></td>
+    </tr>
+  `).join("") || `<tr><td colspan="9">No disabled staff yet.</td></tr>`;
+  if (summary) summary.textContent = `${disabledStaff.length} disabled staff`;
 }
 
 function renderHrSetup() {
@@ -7919,8 +8510,13 @@ function normalizeRolePermission(roleName = "") {
   }
   if (!rolePermissions[cleanRole]) rolePermissions[cleanRole] = getDefaultRolePermission(cleanRole);
   ACCESS_PERMISSION_MODULES.forEach(moduleId => {
-    if (!rolePermissions[cleanRole][moduleId]) rolePermissions[cleanRole][moduleId] = {};
+    const isNewModule = !rolePermissions[cleanRole][moduleId];
+    if (isNewModule) rolePermissions[cleanRole][moduleId] = {};
     ACCESS_ACTIONS.forEach(action => {
+      if (isNewModule && (moduleId === "dayBoarders" || moduleId === "roboticsStudents" || moduleId === "tuitionFeeStudents" || moduleId === "transportFeeStudents") && action === "view") {
+        rolePermissions[cleanRole][moduleId][action] = true;
+        return;
+      }
       rolePermissions[cleanRole][moduleId][action] = Boolean(rolePermissions[cleanRole][moduleId][action]);
     });
   });
@@ -8774,6 +9370,13 @@ function getAcademicMonthDate(month, day) {
   return new Date(year, calendarMonth, day);
 }
 
+function isAcademicMonthOnOrBefore(month, asOfDate = new Date()) {
+  const monthStart = getAcademicMonthDate(month, 1);
+  if (!(monthStart instanceof Date) || Number.isNaN(monthStart.getTime())) return false;
+  const asOf = parseDateDDMMYYYY(asOfDate);
+  return monthStart.getTime() <= asOf.getTime();
+}
+
 function getFineDays(fromDate, toDate) {
   if (toDate < fromDate) return 0;
   const dayMs = 24 * 60 * 60 * 1000;
@@ -9002,10 +9605,25 @@ function dueFeesStudentMatchesSearch(student, query = "") {
   return rawMatch || compactMatch || admissionLastMatch;
 }
 
+function getMonthlyFeeHeadDueAmount(student, row, month) {
+  if (!student || !row || !month) return 0;
+  if (row.name === "Transport Fees") {
+    const monthlyAmount = getTransportMonthCharge(student, month);
+    if (monthlyAmount <= 0) return 0;
+    return Math.max(monthlyAmount - Number(getTransportMonthPaidInfo(student, row, month).transport || 0), 0);
+  }
+  const monthlyAmount = Number(row?.monthlyAmount || 0);
+  if (monthlyAmount <= 0) return 0;
+  if (row.name === "Tuition Fee") {
+    return Math.max(monthlyAmount - Number(getTuitionMonthPaidInfo(student, row, month).tuition || 0), 0);
+  }
+  const paid = Math.min(monthlyAmount, Number(getLedgerMonthFeePaidAmount(student, row, month) || 0));
+  return Math.max(monthlyAmount - paid, 0);
+}
+
 function getSearchDueMonthDetails(student, row, selectedMonth = "") {
   const monthCutoff = selectedMonth ? ACADEMIC_MONTHS.indexOf(selectedMonth) : -1;
   const today = new Date();
-  const paidMonths = getPaidLedgerMonths(student, row);
   return (row.months || [])
     .filter(month => {
       const monthIndex = ACADEMIC_MONTHS.indexOf(month);
@@ -9013,19 +9631,13 @@ function getSearchDueMonthDetails(student, row, selectedMonth = "") {
       return getAcademicMonthDate(month, 1) <= today;
     })
     .map(month => {
-      if (row.name === "Tuition Fee") {
-        const paid = getTuitionMonthPaidInfo(student, row, month);
-        const amount = Math.max(Number(row.monthlyAmount || 0) - paid.tuition, 0);
-        const fineDue = getTuitionMonthFineDue(student, row, month);
-        return {month, amount, fine: fineDue, total: amount + fineDue};
-      }
-      if (row.name === "Transport Fees") {
-        const paid = getTransportMonthPaidInfo(student, row, month);
-        const amount = Math.max(Number(row.monthlyAmount || 0) - Number(paid.transport || 0), 0);
-        const fineDue = getTransportMonthFineDue(student, row, month);
-        return {month, amount, fine: fineDue, total: amount + fineDue};
-      }
-      return paidMonths.has(month) ? null : {month, amount: Number(row.monthlyAmount || 0), fine: 0, total: Number(row.monthlyAmount || 0)};
+      const amount = getMonthlyFeeHeadDueAmount(student, row, month);
+      const fineDue = row.name === "Tuition Fee"
+        ? getTuitionMonthFineDue(student, row, month)
+        : row.name === "Transport Fees"
+          ? getTransportMonthFineDue(student, row, month)
+          : 0;
+      return amount + fineDue > 0 ? {month, amount, fine: fineDue, total: amount + fineDue} : null;
     })
     .filter(item => item && item.total > 0);
 }
@@ -9033,22 +9645,13 @@ function getSearchDueMonthDetails(student, row, selectedMonth = "") {
 function getSearchDueMonthItem(student, row, month) {
   if (!Array.isArray(row.months) || !row.months.includes(month)) return null;
   if (getAcademicMonthDate(month, 1) > new Date()) return null;
-  const paidMonths = getPaidLedgerMonths(student, row);
-  if (row.name === "Tuition Fee") {
-    const paid = getTuitionMonthPaidInfo(student, row, month);
-    const amount = Math.max(Number(row.monthlyAmount || 0) - paid.tuition, 0);
-    const fineDue = getTuitionMonthFineDue(student, row, month);
-    return amount + fineDue > 0 ? {month, amount, fine: fineDue, total: amount + fineDue} : null;
-  }
-  if (row.name === "Transport Fees") {
-    const paid = getTransportMonthPaidInfo(student, row, month);
-    const amount = Math.max(Number(row.monthlyAmount || 0) - Number(paid.transport || 0), 0);
-    const fineDue = getTransportMonthFineDue(student, row, month);
-    return amount + fineDue > 0 ? {month, amount, fine: fineDue, total: amount + fineDue} : null;
-  }
-  if (paidMonths.has(month)) return null;
-  const amount = Number(row.monthlyAmount || 0);
-  return amount > 0 ? {month, amount, fine: 0, total: amount} : null;
+  const amount = getMonthlyFeeHeadDueAmount(student, row, month);
+  const fineDue = row.name === "Tuition Fee"
+    ? getTuitionMonthFineDue(student, row, month)
+    : row.name === "Transport Fees"
+      ? getTransportMonthFineDue(student, row, month)
+      : 0;
+  return amount + fineDue > 0 ? {month, amount, fine: fineDue, total: amount + fineDue} : null;
 }
 
 function getDueFeesStudentClassSections() {
@@ -9233,8 +9836,8 @@ function renderFinanceSessionHeavyAggregates() {
   const monthlyBreakdown = document.getElementById("kpiFeesMonthlyBreakdown");
   if (monthlyBreakdown) {
     monthlyBreakdown.innerHTML = dashboardMonthly.monthlyBreakdown.map(item => `
-      <button class="monthly-fee-pill ${activeDashboardFeeMonth === item.month ? "active" : ""}" type="button" data-dashboard-fee-month="${escapeHtml(item.month)}" aria-pressed="${activeDashboardFeeMonth === item.month ? "true" : "false"}">
-        <span>${item.month}</span>
+      <button class="monthly-fee-pill ${activeDashboardFeeMonth === item.key ? "active" : ""}" type="button" data-dashboard-fee-month="${escapeHtml(item.key)}" aria-pressed="${activeDashboardFeeMonth === item.key ? "true" : "false"}">
+        <span>${escapeHtml(item.label)}</span>
         <strong>${Number(item.amount || 0).toLocaleString("en-IN")}</strong>
       </button>
     `).join("");
@@ -9294,6 +9897,57 @@ function renderFinanceSession(includeTables = true, options = {}) {
   renderDueFeesSearch();
 }
 
+function getCalendarMonthName(dateValue = new Date()) {
+  return ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][parseDateDDMMYYYY(dateValue).getMonth()] || "";
+}
+
+function getAcademicMonthYear(month) {
+  const {startYear, endYear} = getSessionYears();
+  const index = ACADEMIC_MONTHS.indexOf(month);
+  return index >= 0 && index <= 8 ? startYear : endYear;
+}
+
+function getDashboardFeeMonthInfo(month, year) {
+  const cleanMonth = String(month || "").trim();
+  const cleanYear = Number(year || 0);
+  if (!cleanMonth || !cleanYear) return null;
+  return {
+    month: cleanMonth,
+    year: cleanYear,
+    key: `${cleanMonth}-${cleanYear}`,
+    label: `${cleanMonth} ${cleanYear}`
+  };
+}
+
+function parseDashboardFeeMonthKey(value = "") {
+  const clean = String(value || "").trim();
+  const tagged = clean.match(/^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[-\s](\d{4})$/i);
+  if (tagged) {
+    const month = tagged[1][0].toUpperCase() + tagged[1].slice(1, 3).toLowerCase();
+    return getDashboardFeeMonthInfo(month, tagged[2]);
+  }
+  if (ACADEMIC_MONTHS.includes(clean)) {
+    return getDashboardFeeMonthInfo(clean, getAcademicMonthYear(clean));
+  }
+  return null;
+}
+
+function getDashboardCollectionMonthInfo(dateValue) {
+  const date = parseDateDDMMYYYY(dateValue);
+  return getDashboardFeeMonthInfo(getCalendarMonthName(date), date.getFullYear());
+}
+
+function compareDashboardFeeMonthKeys(left, right) {
+  const a = parseDashboardFeeMonthKey(left);
+  const b = parseDashboardFeeMonthKey(right);
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  if (a.year !== b.year) return a.year - b.year;
+  const calendarMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  return calendarMonths.indexOf(a.month) - calendarMonths.indexOf(b.month);
+}
+
 function getDashboardMonthlyFeeCollectionSummary() {
   const activeStudents = getActiveStudents();
   const expected = activeStudents.reduce((sum, student) => {
@@ -9301,30 +9955,88 @@ function getDashboardMonthlyFeeCollectionSummary() {
       .filter(item => Array.isArray(item.months) && item.months.length)
       .reduce((itemSum, item) => itemSum + Number(item.total || 0), 0);
   }, 0);
-  const monthlyTotals = ACADEMIC_MONTHS.reduce((totals, month) => {
-    totals[month] = 0;
-    return totals;
-  }, {});
+  const monthlyTotals = {};
   getDailyCollectionReportRows().forEach(row => {
-    const collectionDate = parseDateDDMMYYYY(row.date);
-    const month = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][collectionDate.getMonth()] || "";
-    if (!Object.prototype.hasOwnProperty.call(monthlyTotals, month)) return;
-    monthlyTotals[month] += Number(row.total || 0);
+    const info = getDashboardCollectionMonthInfo(row.date);
+    if (!info) return;
+    monthlyTotals[info.key] = (monthlyTotals[info.key] || 0) + Number(row.total || 0);
   });
+  const sessionKeys = ACADEMIC_MONTHS.map(month => getDashboardFeeMonthInfo(month, getAcademicMonthYear(month))?.key).filter(Boolean);
+  const extraKeys = Object.keys(monthlyTotals).filter(key => !sessionKeys.includes(key) && Number(monthlyTotals[key] || 0) > 0);
+  const monthKeys = [...sessionKeys, ...extraKeys].sort(compareDashboardFeeMonthKeys);
   const collected = Object.values(monthlyTotals).reduce((sum, amount) => sum + Number(amount || 0), 0);
   return {
     expected,
     collected,
     percent: expected > 0 ? Math.min(100, Math.round((collected / expected) * 100)) : 0,
-    monthlyBreakdown: ACADEMIC_MONTHS.map(month => ({
-      month,
-      amount: monthlyTotals[month] || 0
-    }))
+    monthlyBreakdown: monthKeys.map(key => {
+      const info = parseDashboardFeeMonthKey(key);
+      return {
+        key,
+        month: info?.month || key,
+        year: info?.year || "",
+        label: info?.label || key,
+        amount: monthlyTotals[key] || 0
+      };
+    })
   };
 }
 
+function getDashboardFeeHeadStudentStatKey(head = "") {
+  const normalized = normalizePaymentFeeHead(head).toLowerCase();
+  if (["tuition fee", "tuition fees"].includes(normalized)) return "tuition";
+  if (["transport fees", "transport fee", "transport"].includes(normalized)) return "transport";
+  if (["day boarding fees", "day boarding fee", "day boarding"].includes(normalized)) return "dayBoarding";
+  if (["robotics fees", "robotics fee", "robotics"].includes(normalized)) return "robotics";
+  if (["tiffin fees", "tiffin fee", "tiffin", "tiffin/lunch/other", "tiffin lunch other"].includes(normalized)) return "tiffin";
+  return "";
+}
+
+function addDashboardFeeHeadAmount(heads, head, amount = 0, studentKey = "") {
+  const label = normalizePaymentFeeHead(head || "Payment");
+  const current = heads.get(label) || {amount: 0, students: new Set()};
+  current.amount += Number(amount || 0);
+  if (studentKey && Number(amount || 0) > 0 && !/late fine/i.test(label)) {
+    current.students.add(String(studentKey));
+  }
+  heads.set(label, current);
+}
+
+function formatDashboardFeeHeadStudentMeta(head = "", amount = 0, studentCount = 0) {
+  const statKey = getDashboardFeeHeadStudentStatKey(head);
+  if (!statKey || !studentCount) return "";
+  const studentLabel = `${studentCount.toLocaleString("en-IN")} student${studentCount === 1 ? "" : "s"}`;
+  if (statKey === "tuition") {
+    const average = Math.round(Number(amount || 0) / studentCount);
+    return `${studentLabel} · Avg ${formatRs(average)}`;
+  }
+  return studentLabel;
+}
+
+function getDashboardFeeMonthPayments(selected) {
+  const payments = [];
+  const seenPaymentLines = new Set();
+  const addPayment = (admissionNo, payment, dateLabel) => {
+    if (!selected || !isDailyCollectionReceiptBacked(payment)) return;
+    const paymentMonth = getDashboardCollectionMonthInfo(dateLabel || payment.date);
+    if (!paymentMonth || paymentMonth.key !== selected.key) return;
+    const dedupeKey = getDailyCollectionPaymentDedupeKey(admissionNo, payment, dateLabel || formatDateDDMMYYYY(payment.date));
+    if (seenPaymentLines.has(dedupeKey)) return;
+    seenPaymentLines.add(dedupeKey);
+    payments.push({admissionNo, payment, dateLabel: dateLabel || formatDateDDMMYYYY(payment.date)});
+  };
+  Object.entries(getDailyCollectionSessionPayments()).forEach(([admissionNo, rows]) => {
+    (rows || []).forEach(payment => {
+      if (isPaymentReceiptDeleted(deletedPaymentReceipts, activeSession, admissionNo, payment.receipt)) return;
+      addPayment(admissionNo, payment, formatDateDDMMYYYY(payment.date));
+    });
+  });
+  return payments;
+}
+
 function getDashboardFeeMonthDetails(month = "") {
-  const selectedMonth = String(month || "").trim();
+  const selected = parseDashboardFeeMonthKey(month);
+  const selectedMonth = selected?.label || String(month || "").trim();
   const monthTotals = {
     month: selectedMonth,
     total: 0,
@@ -9336,40 +10048,35 @@ function getDashboardFeeMonthDetails(month = "") {
     students: new Set(),
     heads: new Map()
   };
-  if (!selectedMonth) return monthTotals;
-  const calendarMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-  const sessionPayments = collectedPayments[activeSession] || {};
-  Object.entries(sessionPayments).forEach(([admissionNo, payments]) => {
+  if (!selected) return monthTotals;
+  getDashboardFeeMonthPayments(selected).forEach(({admissionNo, payment}) => {
     const student = findStudentByAdmissionNo(admissionNo);
-    (payments || []).forEach(payment => {
-      const paymentMonth = calendarMonths[parseDateDDMMYYYY(payment.date).getMonth()] || "";
-      if (paymentMonth !== selectedMonth) return;
-      const allocations = dedupePaymentAllocations(payment.allocations || []);
-      const grossTotal = allocations.length
-        ? allocations.reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0)
-        : Number(payment.amount || 0);
-      const discount = Number(payment.discountAmount || 0);
-      const total = Math.max(grossTotal - discount, 0);
-      const split = getPaymentSplitForAmount(payment, total);
-      const fine = allocations
-        .filter(allocation => ["Tuition Late Fine", "Transport Late Fine"].includes(allocation.head))
-        .reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0);
-      monthTotals.total += total;
-      monthTotals.bank += split.bank;
-      monthTotals.cash += split.cash;
-      monthTotals.fine += fine;
-      monthTotals.discount += discount;
-      if (payment.receipt) monthTotals.receipts.add(String(payment.receipt));
-      if (student?.name || admissionNo) monthTotals.students.add(student?.name || admissionNo);
-      if (!allocations.length) {
-        const fallbackHead = normalizePaymentFeeHead(payment.head || payment.feeHead || payment.fee_head || "Payment");
-        monthTotals.heads.set(fallbackHead, (monthTotals.heads.get(fallbackHead) || 0) + total);
-        return;
-      }
-      allocations.forEach(allocation => {
-        const head = normalizePaymentFeeHead(allocation.head || "Payment");
-        monthTotals.heads.set(head, (monthTotals.heads.get(head) || 0) + Number(allocation.amount || 0));
-      });
+    const studentKey = normalizeAdmissionNo(admissionNo || student?.admissionNo || "") || String(student?.name || "").trim();
+    const allocations = dedupePaymentAllocations(payment.allocations || []);
+    const grossTotal = allocations.length
+      ? allocations.reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0)
+      : Number(payment.amount || 0);
+    const discount = Number(payment.discountAmount || 0);
+    const total = Math.max(grossTotal - discount, 0);
+    const split = getPaymentSplitForAmount(payment, total);
+    const fine = allocations
+      .filter(allocation => ["Tuition Late Fine", "Transport Late Fine"].includes(allocation.head))
+      .reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0);
+    monthTotals.total += total;
+    monthTotals.bank += split.bank;
+    monthTotals.cash += split.cash;
+    monthTotals.fine += fine;
+    monthTotals.discount += discount;
+    if (payment.receipt) monthTotals.receipts.add(String(payment.receipt));
+    if (studentKey) monthTotals.students.add(studentKey);
+    if (!allocations.length) {
+      const fallbackHead = normalizePaymentFeeHead(payment.head || payment.feeHead || payment.fee_head || "Payment");
+      addDashboardFeeHeadAmount(monthTotals.heads, fallbackHead, total, studentKey);
+      return;
+    }
+    allocations.forEach(allocation => {
+      const head = normalizePaymentFeeHead(allocation.head || "Payment");
+      addDashboardFeeHeadAmount(monthTotals.heads, head, Number(allocation.amount || 0), studentKey);
     });
   });
   return monthTotals;
@@ -9387,13 +10094,18 @@ function openDashboardFeeMonthDetails(month = "") {
   }
   const details = getDashboardFeeMonthDetails(selectedMonth);
   const headRows = [...details.heads.entries()]
+    .map(([head, info]) => {
+      const amount = Number(info?.amount || 0);
+      const studentCount = info?.students instanceof Set ? info.students.size : Number(info?.students || 0);
+      return [head, amount, studentCount];
+    })
     .sort((a, b) => Number(b[1] || 0) - Number(a[1] || 0))
     .slice(0, 8);
   if (title) title.textContent = `${selectedMonth} Collection Details`;
   box.innerHTML = `
     <div class="monthly-fee-detail-head">
       <strong>${escapeHtml(selectedMonth)} Collection Details</strong>
-      <span>${details.receipts.size} receipt(s)</span>
+      <span>${details.receipts.size} receipt(s) · ${details.students.size} student(s)</span>
     </div>
     <div class="monthly-fee-detail-stats">
       <article><span>Bank</span><b>${formatRs(details.bank)}</b></article>
@@ -9402,9 +10114,17 @@ function openDashboardFeeMonthDetails(month = "") {
       <article><span>Total</span><b>${formatRs(details.total)}</b></article>
     </div>
     <div class="monthly-fee-head-list">
-      ${headRows.map(([head, amount]) => `
-        <div><span>${escapeHtml(head)}</span><strong>${formatRs(amount)}</strong></div>
-      `).join("") || `<p>No collection found for ${escapeHtml(selectedMonth)}.</p>`}
+      ${headRows.map(([head, amount, studentCount]) => {
+        const meta = formatDashboardFeeHeadStudentMeta(head, amount, studentCount);
+        return `
+        <div class="monthly-fee-head-row">
+          <div class="monthly-fee-head-copy">
+            <span>${escapeHtml(head)}</span>
+            ${meta ? `<small>${escapeHtml(meta)}</small>` : ""}
+          </div>
+          <strong>${formatRs(amount)}</strong>
+        </div>`;
+      }).join("") || `<p>No collection found for ${escapeHtml(selectedMonth)}.</p>`}
       ${details.discount > 0 ? `<div class="discount"><span>Discount adjusted</span><strong>${formatRs(details.discount)}</strong></div>` : ""}
     </div>
   `;
@@ -9733,21 +10453,81 @@ function setAdmissionMonthGroups(student = {}) {
   setCheckedMonths("othersMonths", student.othersMonths);
 }
 
+function rememberPaymentIdentity(payment = {}) {
+  const id = String(payment?.id || "").trim();
+  if (id) return `id:${id}`;
+  const receipt = String(payment?.receipt || "").trim().toLowerCase();
+  return receipt ? `receipt:${receipt}` : "";
+}
+
+function preferredCollectedPaymentKey(admissionNo = "", sessionPayments = {}, studentList = students) {
+  const normalized = normalizeAdmissionNo(admissionNo);
+  const roster = Array.isArray(studentList) ? studentList : [];
+  const student = roster.find(item => normalizeAdmissionNo(item?.admissionNo) === normalized);
+  const official = String(student?.admissionNo || "").trim();
+  if (official && (!normalized || normalizeAdmissionNo(official) === normalized)) return official;
+  const clean = Object.keys(sessionPayments || {}).find(key => normalizeAdmissionNo(key) === normalized && !/\s/.test(String(key)));
+  if (clean) return clean;
+  return String(admissionNo || "").trim().replace(/\s*\/\s*/g, "/").replace(/\s+/g, "") || String(admissionNo || "").trim();
+}
+
+function collapseCollectedPaymentKeys(collected = collectedPayments, studentList = students) {
+  if (!collected || typeof collected !== "object") return collected;
+  Object.values(collected).forEach(sessionPayments => {
+    if (!sessionPayments || typeof sessionPayments !== "object" || Array.isArray(sessionPayments)) return;
+    const groups = new Map();
+    Object.keys(sessionPayments).forEach(key => {
+      const norm = normalizeAdmissionNo(key) || String(key || "").trim();
+      if (!norm) return;
+      if (!groups.has(norm)) groups.set(norm, []);
+      groups.get(norm).push(key);
+    });
+    groups.forEach(groupKeys => {
+      const canonical = preferredCollectedPaymentKey(groupKeys[0], sessionPayments, studentList);
+      if (!canonical) return;
+      if (!Array.isArray(sessionPayments[canonical])) sessionPayments[canonical] = [];
+      const seen = new Set();
+      sessionPayments[canonical].forEach(payment => {
+        const identity = rememberPaymentIdentity(payment);
+        if (identity) seen.add(identity);
+      });
+      groupKeys.forEach(key => {
+        if (key === canonical) return;
+        (Array.isArray(sessionPayments[key]) ? sessionPayments[key] : []).forEach(payment => {
+          if (!payment || typeof payment !== "object") return;
+          const identity = rememberPaymentIdentity(payment);
+          if (identity && seen.has(identity)) return;
+          if (identity) seen.add(identity);
+          sessionPayments[canonical].push(payment);
+        });
+        delete sessionPayments[key];
+      });
+    });
+  });
+  return collected;
+}
+
 function getSessionPayments(admissionNo) {
   if (!collectedPayments[activeSession]) collectedPayments[activeSession] = {};
   const sessionPayments = collectedPayments[activeSession];
-  const requestedKey = String(admissionNo || "").trim();
-  const normalizedKey = normalizeAdmissionNo(requestedKey);
-  const serialKey = getAdmissionNoSerialPart(requestedKey);
-  const canonicalKey = [requestedKey, normalizedKey, serialKey]
-    .filter(Boolean)
-    .find(key => Array.isArray(sessionPayments[key]))
-    || Object.keys(sessionPayments).find(key => normalizeAdmissionNo(key) === normalizedKey)
-    || requestedKey;
-  if (!sessionPayments[canonicalKey]) sessionPayments[canonicalKey] = [];
-  [requestedKey, normalizedKey, serialKey].filter(Boolean).forEach(key => {
-    if (key === canonicalKey || !Array.isArray(sessionPayments[key]) || !arePaymentAdmissionKeysRelated(key, canonicalKey)) return;
-    sessionPayments[canonicalKey] = mergePaymentList(sessionPayments[canonicalKey], sessionPayments[key]);
+  const canonicalKey = preferredCollectedPaymentKey(admissionNo, sessionPayments);
+  if (!Array.isArray(sessionPayments[canonicalKey])) sessionPayments[canonicalKey] = [];
+  const normalizedKey = normalizeAdmissionNo(canonicalKey);
+  Object.keys(sessionPayments).forEach(key => {
+    if (key === canonicalKey) return;
+    if (normalizeAdmissionNo(key) !== normalizedKey && !arePaymentAdmissionKeysRelated(key, canonicalKey)) return;
+    const seen = new Set();
+    sessionPayments[canonicalKey].forEach(payment => {
+      const identity = rememberPaymentIdentity(payment);
+      if (identity) seen.add(identity);
+    });
+    (sessionPayments[key] || []).forEach(payment => {
+      if (!payment || typeof payment !== "object") return;
+      const identity = rememberPaymentIdentity(payment);
+      if (identity && seen.has(identity)) return;
+      if (identity) seen.add(identity);
+      sessionPayments[canonicalKey].push(payment);
+    });
     delete sessionPayments[key];
   });
   return sessionPayments[canonicalKey];
@@ -9777,39 +10557,17 @@ function getTuitionMonthPayments(admissionNo) {
   }, {});
 }
 
+function getExactMonthFeePaidAmount(student, row, month) {
+  if (!student || !row || !month) return 0;
+  return getSessionPayments(student.admissionNo).reduce((sum, payment) => {
+    return sum + getPaymentAllocationsWithFallback(payment)
+      .filter(allocation => allocationMatchesHead(allocation, row.name) && allocationMatchesMonth(allocation, month) && !/fine/i.test(normalizePaymentFeeHead(allocation.head)))
+      .reduce((allocationSum, allocation) => allocationSum + Number(allocation.amount || 0), 0);
+  }, 0);
+}
+
 function getMonthlyFeePaidAmount(student, row, month) {
-  if (!student || !row || !month || !Array.isArray(row.months)) return 0;
-  const monthlyAmount = Number(row.monthlyAmount || 0);
-  const payments = getSessionPayments(student.admissionNo);
-  const exactMonthAmounts = row.months.reduce((totals, itemMonth) => {
-    totals[itemMonth] = payments.reduce((sum, payment) => {
-      return sum + getPaymentAllocationsWithFallback(payment)
-        .filter(allocation => allocationMatchesHead(allocation, row.name) && allocationMatchesMonth(allocation, itemMonth) && !/fine/i.test(normalizePaymentFeeHead(allocation.head)))
-        .reduce((allocationSum, allocation) => allocationSum + Number(allocation.amount || 0), 0);
-    }, 0);
-    return totals;
-  }, {});
-  const exact = Number(exactMonthAmounts[month] || 0);
-  if (!monthlyAmount || exact >= monthlyAmount) return exact;
-  const chunks = [];
-  payments.slice().reverse().forEach(payment => {
-    (payment.allocations || [])
-      .filter(allocation => allocationMatchesHead(allocation, row.name) && !normalizePaymentMonth(allocation.month) && !/fine/i.test(normalizePaymentFeeHead(allocation.head)))
-      .forEach(allocation => chunks.push(Number(allocation.amount || 0)));
-  });
-  for (const itemMonth of row.months) {
-    let needed = Math.max(monthlyAmount - Number(exactMonthAmounts[itemMonth] || 0), 0);
-    let applied = 0;
-    while (needed > 0 && chunks.length) {
-      const used = Math.min(needed, chunks[0]);
-      if (itemMonth === month) applied += used;
-      chunks[0] -= used;
-      needed -= used;
-      if (chunks[0] <= 0) chunks.shift();
-    }
-    if (itemMonth === month) return exact + applied;
-  }
-  return exact;
+  return getExactMonthFeePaidAmount(student, row, month);
 }
 
 function getTuitionMonthPaidInfo(student, row, month) {
@@ -9840,6 +10598,43 @@ function shouldWaiveRepeatFineAfterFinePaid(paid = {}, paidKey = "", monthlyAmou
   return (finePaid > 0 || hasAnyFinePaidForMonth(admissionNo, month)) && dueBalance > 0 && dueBalance <= MONTHLY_FINE_PAID_SMALL_DUE_LIMIT;
 }
 
+function mergeTransportMonthExtras(existing = {}, incoming = {}) {
+  const merged = {};
+  [existing, incoming].forEach(source => {
+    if (!source || typeof source !== "object") return;
+    Object.entries(source).forEach(([month, amount]) => {
+      const cleanMonth = normalizePaymentMonth(month) || String(month || "").trim();
+      const extra = Math.max(0, Number(amount || 0));
+      if (!cleanMonth || extra <= 0) return;
+      merged[cleanMonth] = Math.max(Number(merged[cleanMonth] || 0), extra);
+    });
+  });
+  return merged;
+}
+
+function getTransportMonthExtra(student = {}, month = "") {
+  const extras = student?.transportMonthExtras;
+  const cleanMonth = normalizePaymentMonth(month) || String(month || "").trim();
+  if (!extras || typeof extras !== "object" || !cleanMonth) return 0;
+  return Math.max(0, Number(extras[cleanMonth] || extras[month] || 0));
+}
+
+function getTransportMonthCharge(student = {}, month = "") {
+  return Math.max(0, Number(student.transportFee || 0) + getTransportMonthExtra(student, month));
+}
+
+function setTransportMonthExtra(student, month = "", amount = 0) {
+  if (!student) return 0;
+  const cleanMonth = normalizePaymentMonth(month) || String(month || "").trim();
+  if (!cleanMonth) return 0;
+  const extra = Math.max(0, Math.round(Number(amount || 0)));
+  if (!student.transportMonthExtras || typeof student.transportMonthExtras !== "object") student.transportMonthExtras = {};
+  if (extra > 0) student.transportMonthExtras[cleanMonth] = extra;
+  else delete student.transportMonthExtras[cleanMonth];
+  student.updatedAt = new Date().toISOString();
+  return extra;
+}
+
 function getTransportMonthPayments(admissionNo) {
   return getSessionPayments(admissionNo).reduce((months, payment) => {
     getPaymentAllocationsWithFallback(payment).forEach(allocation => {
@@ -9856,12 +10651,15 @@ function getTransportMonthPayments(admissionNo) {
 
 function getTransportMonthPaidInfo(student, row, month) {
   const paid = getTransportMonthPayments(student.admissionNo)[month] || {transport: 0, fine: 0};
-  const monthlyAmount = Number(row?.monthlyAmount || student.transportFee || 0);
+  const standingAmount = Math.max(0, Number(student.transportFee || row?.monthlyAmount || 0));
+  const monthlyAmount = getTransportMonthCharge(student, month) || standingAmount;
   const transport = Math.max(Number(paid.transport || 0), getMonthlyFeePaidAmount(student, row, month));
   return {
     ...paid,
     transport,
+    standingAmount,
     monthlyAmount,
+    isStandingSettled: standingAmount > 0 && transport >= standingAmount,
     isSettled: monthlyAmount > 0 && transport >= monthlyAmount
   };
 }
@@ -9882,15 +10680,15 @@ function getTuitionMonthCollectFineDue(student, row, month, paymentDate = new Da
 
 function getTransportMonthFineDue(student, row, month, paymentDate = new Date()) {
   const paid = getTransportMonthPaidInfo(student, row, month);
-  if (paid.isSettled) return 0;
-  if (shouldWaiveRepeatFineAfterFinePaid(paid, "transport", paid.monthlyAmount, student.admissionNo, month)) return 0;
+  if (paid.isSettled || paid.isStandingSettled) return 0;
+  if (shouldWaiveRepeatFineAfterFinePaid(paid, "transport", paid.standingAmount || paid.monthlyAmount, student.admissionNo, month)) return 0;
   return Math.max(calculateTransportFineForMonth(month, paymentDate) - Number(paid.fine || 0), 0);
 }
 
 function getTransportMonthCollectFineDue(student, row, month, paymentDate = new Date()) {
   const paid = getTransportMonthPaidInfo(student, row, month);
-  if (paid.isSettled) return 0;
-  if (shouldWaiveRepeatFineAfterFinePaid(paid, "transport", paid.monthlyAmount, student.admissionNo, month)) return 0;
+  if (paid.isSettled || paid.isStandingSettled) return 0;
+  if (shouldWaiveRepeatFineAfterFinePaid(paid, "transport", paid.standingAmount || paid.monthlyAmount, student.admissionNo, month)) return 0;
   return Math.max(calculateTransportFineForMonth(month, paymentDate) - Number(paid.fine || 0), 0);
 }
 
@@ -9903,7 +10701,7 @@ function getStudentFeeItems(student) {
   const roboticsMonths = getSelectedMonths(student, "roboticsMonths");
   const othersMonths = getSelectedMonths(student, "othersMonths");
   const tuition = Number(student.tuitionFee || 0) * feeMonths.length;
-  const transport = Number(student.transportFee || 0) * transportMonths.length;
+  const transport = transportMonths.reduce((sum, month) => sum + getTransportMonthCharge(student, month), 0);
   const dayBoardingMonthly = Number(student.dayBoardingFee || 0) + Number(student.dayBoardingTransportFee || 0);
   const dayBoarding = dayBoardingMonthly ? dayBoardingMonthly * dayBoardingMonths.length : 0;
   const robotics = Number(student.roboticsFee || 0) * roboticsMonths.length;
@@ -10380,11 +11178,10 @@ function getLedgerPaymentDetails(student, row) {
 function getLedgerMonthPaymentSplit(student, row, month) {
   if (!student || !row || !month) return {amount: 0, bank: 0, cash: 0};
   const matchingHeads = getFeeHeadMatchingHeads(row.name);
-  const payments = getSessionPayments(student.admissionNo);
-  const exact = payments.reduce((total, payment) => {
-    const amount = payment.allocations
-      .filter(allocation => matchingHeads.includes(allocation.head) && allocation.month === month)
-      .reduce((sum, allocation) => sum + allocation.amount, 0);
+  return getSessionPayments(student.admissionNo).reduce((total, payment) => {
+    const amount = getPaymentAllocationsWithFallback(payment)
+      .filter(allocation => matchingHeads.includes(allocation.head) && allocationMatchesMonth(allocation, month))
+      .reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0);
     if (amount <= 0) return total;
     const split = getPaymentSplitForAmount(payment, amount);
     total.amount += amount;
@@ -10392,54 +11189,6 @@ function getLedgerMonthPaymentSplit(student, row, month) {
     total.cash += split.cash;
     return total;
   }, {amount: 0, bank: 0, cash: 0});
-  if (!Array.isArray(row.months) || !row.months.includes(month) || !row.monthlyAmount) return exact;
-  const monthlyAmount = Number(row.monthlyAmount || 0);
-  if (exact.amount >= monthlyAmount) return exact;
-  const exactMonthAmounts = row.months.reduce((totals, itemMonth) => {
-    totals[itemMonth] = payments.reduce((sum, payment) => {
-      return sum + payment.allocations
-        .filter(allocation => allocation.head === row.name && allocation.month === itemMonth)
-        .reduce((allocationSum, allocation) => allocationSum + allocation.amount, 0);
-    }, 0);
-    return totals;
-  }, {});
-  const exactPaidMonths = new Set();
-  row.months.forEach(itemMonth => {
-    if ((exactMonthAmounts[itemMonth] || 0) >= monthlyAmount) exactPaidMonths.add(itemMonth);
-  });
-  const chunks = [];
-  payments.slice().reverse().forEach(payment => {
-    payment.allocations
-      .filter(allocation => allocation.head === row.name && !allocation.month)
-      .forEach(allocation => {
-        const split = getPaymentSplitForAmount(payment, allocation.amount);
-        chunks.push({amount: Number(allocation.amount || 0), bank: split.bank, cash: split.cash});
-      });
-  });
-  const target = {...exact};
-  for (const itemMonth of row.months) {
-    if (exactPaidMonths.has(itemMonth)) continue;
-    let needed = Math.max(monthlyAmount - Number(exactMonthAmounts[itemMonth] || 0), 0);
-    while (needed > 0 && chunks.length) {
-      const chunk = chunks[0];
-      const used = Math.min(needed, chunk.amount);
-      const ratio = chunk.amount > 0 ? used / chunk.amount : 0;
-      const bank = Math.min(used, Math.round(chunk.bank * ratio));
-      const cash = Math.max(used - bank, 0);
-      if (itemMonth === month) {
-        target.amount += used;
-        target.bank += bank;
-        target.cash += cash;
-      }
-      chunk.amount -= used;
-      chunk.bank = Math.max(chunk.bank - bank, 0);
-      chunk.cash = Math.max(chunk.cash - cash, 0);
-      needed -= used;
-      if (chunk.amount <= 0) chunks.shift();
-    }
-    if (itemMonth === month) return target.amount >= monthlyAmount ? target : {amount: 0, bank: 0, cash: 0};
-  }
-  return target;
 }
 
 function getLedgerMonthFineAmount(student, row, month) {
@@ -10468,28 +11217,11 @@ function getLedgerRowFineAmount(student, row) {
 }
 
 function getPaidLedgerMonths(student, row) {
-  if (!student || !row || !Array.isArray(row.months) || !row.months.length || !row.monthlyAmount) return new Set();
+  if (!student || !row || !Array.isArray(row.months) || !row.months.length) return new Set();
   const paidMonths = new Set();
-  const paymentInfo = getSessionPayments(student.admissionNo).reduce((info, payment) => {
-    payment.allocations.forEach(allocation => {
-      if (!allocationMatchesHead(allocation, row.name) || /fine/i.test(normalizePaymentFeeHead(allocation.head))) return;
-      const month = normalizePaymentMonth(allocation.month);
-      if (month) {
-        info.exactMonthTotals[month] = (info.exactMonthTotals[month] || 0) + allocation.amount;
-      } else {
-        info.unassignedPaid += allocation.amount;
-      }
-    });
-    return info;
-  }, {exactMonthTotals: {}, unassignedPaid: 0});
   row.months.forEach(month => {
-    if ((paymentInfo.exactMonthTotals[month] || 0) >= Number(row.monthlyAmount || 0)) paidMonths.add(month);
-  });
-  let unassignedMonthCount = Math.floor(Number(paymentInfo.unassignedPaid || 0) / Number(row.monthlyAmount || 1));
-  row.months.forEach(month => {
-    if (unassignedMonthCount <= 0 || paidMonths.has(month)) return;
-    paidMonths.add(month);
-    unassignedMonthCount -= 1;
+    const monthlyAmount = row.name === "Transport Fees" ? getTransportMonthCharge(student, month) : Number(row.monthlyAmount || 0);
+    if (monthlyAmount > 0 && getExactMonthFeePaidAmount(student, row, month) >= monthlyAmount) paidMonths.add(month);
   });
   return paidMonths;
 }
@@ -10505,9 +11237,11 @@ function getLedgerMonthPaidAmount(student, row, month) {
 }
 
 function isLedgerMonthPartiallyPaid(student, row, month) {
-  if (!student || !row || !month || !row.monthlyAmount) return false;
+  if (!student || !row || !month) return false;
+  const monthlyAmount = row.name === "Transport Fees" ? getTransportMonthCharge(student, month) : Number(row.monthlyAmount || 0);
+  if (monthlyAmount <= 0) return false;
   const paid = getLedgerMonthPaidAmount(student, row, month);
-  return paid > 0 && paid < Number(row.monthlyAmount || 0);
+  return paid > 0 && paid < monthlyAmount;
 }
 
 function getLedgerMonthFeePaidAmount(student, row, month) {
@@ -10556,7 +11290,7 @@ function renderLedgerPeriodCell(student, row) {
         ${months.length ? `
           <div class="period-breakdown-head period-month-row"><span>Month</span><span>Amount</span><span>Partial Payment</span><span>Fine</span><span>Total</span><span></span></div>
           ${months.map(month => {
-            const monthAmount = Number(row.monthlyAmount || 0);
+            const monthAmount = row.name === "Transport Fees" ? getTransportMonthCharge(student, month) : Number(row.monthlyAmount || 0);
             const paidAmount = getLedgerMonthFeePaidAmount(student, row, month);
             const dueAmount = Math.max(monthAmount - Math.min(paidAmount, monthAmount), 0);
             const isPaid = monthAmount > 0 && dueAmount <= 0;
@@ -10565,8 +11299,8 @@ function renderLedgerPeriodCell(student, row) {
             const collectTotal = isPaid ? monthAmount + monthFine : dueAmount + monthFine;
             return `
             <div class="period-breakdown-row period-month-row ${isPaid ? "paid-month" : isPartial ? "partial-month" : ""}">
-              <span>${month}${isPaid ? " Paid" : isPartial ? " Part Paid" : ""}</span>
-              <span>${renderLedgerMonthAmountCell(monthAmount, paidAmount)}</span>
+              <span>${month}${row.name === "Transport Fees" && getTransportMonthExtra(student, month) > 0 ? ` +${getTransportMonthExtra(student, month)}` : ""}${isPaid ? " Paid" : isPartial ? " Part Paid" : ""}</span>
+              <span>${row.name === "Transport Fees" && getTransportMonthExtra(student, month) > 0 ? formatRs(monthAmount) : renderLedgerMonthAmountCell(monthAmount, paidAmount)}</span>
               <span>${renderLedgerMonthPartialCell(monthAmount, paidAmount)}</span>
               <span>${formatRs(monthFine)}</span>
               <span>${formatRs(collectTotal)}</span>
@@ -10859,8 +11593,8 @@ function openCombinedReceiptPreview(student, payment, selectedItems = []) {
           <strong>${formatRs(paidNow)}</strong>
         </div>
         <div class="${dueBalance > 0 ? "receipt-due-balance" : "receipt-clear-balance"}">
-          <span>Due Balance</span>
-          <strong>${formatRs(dueBalance)}</strong>
+          <span>${dueBalance > 0 ? "Due Balance" : "Balance"}</span>
+          <strong>${dueBalance > 0 ? formatRs(dueBalance) : "Nil"}</strong>
         </div>
       </div>
     </article>
@@ -11016,9 +11750,9 @@ function getLedgerMonthlyPaymentReport(student, row) {
   ];
   return orderedMonths.map(month => ({
     ...reports[month],
-    receipts: [...reports[month].receipts],
-    dates: [...reports[month].dates]
-  }));
+    receipts: [...(reports[month]?.receipts || [])],
+    dates: [...(reports[month]?.dates || [])]
+  })).filter(report => Number(report.total || 0) > 0 || report.receipts.length);
 }
 
 function printLedgerPaymentPreviewContent() {
@@ -12023,6 +12757,232 @@ function renderStudentTransportClassFilter() {
   select.value = classes.includes(selected) ? selected : "";
 }
 
+function studentIsDayBoarder(student = {}) {
+  const services = Array.isArray(student.otherServices) ? student.otherServices : [];
+  if (services.some(item => String(item || "").trim().toLowerCase() === "day boarding")) return true;
+  return Number(student.dayBoardingFee || 0) > 0 || Number(student.dayBoardingTransportFee || 0) > 0;
+}
+
+function getDayBoarderFeeDetails(student = {}) {
+  const months = getSelectedMonths(student, "dayBoardingMonths");
+  const boardingFee = Number(student.dayBoardingFee || 0);
+  const transportFee = Number(student.dayBoardingTransportFee || 0);
+  const monthly = boardingFee + transportFee;
+  const sessionTotal = monthly * months.length;
+  const paidRaw = Number(getPaymentAllocationTotals(student.admissionNo || "")["Day Boarding Fees"] || 0);
+  const paid = Math.min(sessionTotal, Math.max(paidRaw, 0));
+  return {
+    months,
+    boardingFee,
+    transportFee,
+    monthly,
+    sessionTotal,
+    paid,
+    due: Math.max(sessionTotal - paid, 0)
+  };
+}
+
+function renderDayBoarders() {
+  const rows = document.getElementById("dayBoarderRows");
+  if (!rows) return;
+  const search = String(document.getElementById("dayBoarderSearch")?.value || "").trim().toLowerCase();
+  const dayBoarders = getActiveStudents()
+    .filter(student => studentIsDayBoarder(student))
+    .filter(student => {
+      if (!search) return true;
+      const classInfo = splitStudentClassSection(student.klass || "");
+      return [student.admissionNo, student.name, classInfo.klass, classInfo.section].join(" ").toLowerCase().includes(search);
+    })
+    .sort((a, b) =>
+      String(a.klass || "").localeCompare(String(b.klass || ""), undefined, {numeric: true}) ||
+      String(a.name || "").localeCompare(String(b.name || ""), undefined, {numeric: true})
+    )
+    .map(student => ({student, classInfo: splitStudentClassSection(student.klass || ""), fees: getDayBoarderFeeDetails(student)}));
+  rows.innerHTML = dayBoarders.map(({student, classInfo, fees}) => {
+    return `
+      <tr>
+        <td><strong>${escapeHtml(student.admissionNo || "-")}</strong></td>
+        <td><button class="student-name-link" type="button" data-open-fee-book="${escapeHtml(student.admissionNo || "")}"><strong>${escapeHtml(student.name || "-")}</strong></button></td>
+        <td>${escapeHtml(classInfo.klass || "-")}</td>
+        <td>${escapeHtml(classInfo.section || "-")}</td>
+        <td>${formatRs(fees.boardingFee)}</td>
+        <td>${formatRs(fees.transportFee)}</td>
+        <td>${escapeHtml(formatMonthPeriod(fees.months))}</td>
+        <td><strong>${formatRs(fees.sessionTotal)}</strong></td>
+        <td>${formatRs(fees.paid)}</td>
+        <td>${formatRs(fees.due)}</td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="10">No day boarding students in this session.</td></tr>`;
+  const summary = document.getElementById("dayBoarderSummary");
+  if (summary) {
+    const monthlyTotal = dayBoarders.reduce((sum, item) => sum + item.fees.monthly, 0);
+    const sessionTotal = dayBoarders.reduce((sum, item) => sum + item.fees.sessionTotal, 0);
+    summary.textContent = `Day boarders: ${dayBoarders.length} | Monthly fees: ${formatRs(monthlyTotal)} | Session total: ${formatRs(sessionTotal)}`;
+  }
+}
+
+function studentTakesRobotics(student = {}) {
+  const services = Array.isArray(student.otherServices) ? student.otherServices : [];
+  if (services.some(item => String(item || "").trim().toLowerCase() === "robotics")) return true;
+  return Number(student.roboticsFee || 0) > 0;
+}
+
+function getRoboticsFeeDetails(student = {}) {
+  const months = getSelectedMonths(student, "roboticsMonths");
+  const monthly = Number(student.roboticsFee || 0);
+  const sessionTotal = monthly * months.length;
+  const paidRaw = Number(getPaymentAllocationTotals(student.admissionNo || "")["Robotics Fees"] || 0);
+  const paid = Math.min(sessionTotal, Math.max(paidRaw, 0));
+  return {
+    months,
+    monthly,
+    sessionTotal,
+    paid,
+    due: Math.max(sessionTotal - paid, 0)
+  };
+}
+
+function renderRoboticsStudents() {
+  const rows = document.getElementById("roboticsStudentRows");
+  if (!rows) return;
+  const search = String(document.getElementById("roboticsStudentSearch")?.value || "").trim().toLowerCase();
+  const roboticsStudents = getActiveStudents()
+    .filter(student => studentTakesRobotics(student))
+    .filter(student => {
+      if (!search) return true;
+      const classInfo = splitStudentClassSection(student.klass || "");
+      return [student.admissionNo, student.name, classInfo.klass, classInfo.section].join(" ").toLowerCase().includes(search);
+    })
+    .sort((a, b) =>
+      String(a.klass || "").localeCompare(String(b.klass || ""), undefined, {numeric: true}) ||
+      String(a.name || "").localeCompare(String(b.name || ""), undefined, {numeric: true})
+    )
+    .map(student => ({student, classInfo: splitStudentClassSection(student.klass || ""), fees: getRoboticsFeeDetails(student)}));
+  rows.innerHTML = roboticsStudents.map(({student, classInfo, fees}) => {
+    return `
+      <tr>
+        <td><strong>${escapeHtml(student.admissionNo || "-")}</strong></td>
+        <td><button class="student-name-link" type="button" data-open-fee-book="${escapeHtml(student.admissionNo || "")}"><strong>${escapeHtml(student.name || "-")}</strong></button></td>
+        <td>${escapeHtml(classInfo.klass || "-")}</td>
+        <td>${escapeHtml(classInfo.section || "-")}</td>
+        <td>${formatRs(fees.monthly)}</td>
+        <td>${escapeHtml(formatMonthPeriod(fees.months))}</td>
+        <td><strong>${formatRs(fees.sessionTotal)}</strong></td>
+        <td>${formatRs(fees.paid)}</td>
+        <td>${formatRs(fees.due)}</td>
+      </tr>
+    `;
+  }).join("") || `<tr><td colspan="9">No robotics students in this session.</td></tr>`;
+  const summary = document.getElementById("roboticsStudentSummary");
+  if (summary) {
+    const monthlyTotal = roboticsStudents.reduce((sum, item) => sum + item.fees.monthly, 0);
+    const sessionTotal = roboticsStudents.reduce((sum, item) => sum + item.fees.sessionTotal, 0);
+    summary.textContent = `Robotics students: ${roboticsStudents.length} | Monthly fees: ${formatRs(monthlyTotal)} | Session total: ${formatRs(sessionTotal)}`;
+  }
+}
+
+function studentHasTuitionFee(student = {}) {
+  return Number(student.tuitionFee || 0) > 0;
+}
+
+function getTuitionFeeDetails(student = {}) {
+  const months = getSelectedMonths(student, "feeMonths");
+  const monthly = Number(student.tuitionFee || 0);
+  const sessionTotal = monthly * months.length;
+  const paidRaw = Number(getPaymentAllocationTotals(student.admissionNo || "")["Tuition Fee"] || 0);
+  const paid = Math.min(sessionTotal, Math.max(paidRaw, 0));
+  return {
+    months,
+    monthly,
+    sessionTotal,
+    paid,
+    due: Math.max(sessionTotal - paid, 0)
+  };
+}
+
+function renderFeeStudentRows(rows, items, emptyText, columnCount) {
+  rows.innerHTML = items.map(({student, classInfo, fees, extraCell = ""}) => `
+    <tr>
+      <td><strong>${escapeHtml(student.admissionNo || "-")}</strong></td>
+      <td><button class="student-name-link" type="button" data-open-fee-book="${escapeHtml(student.admissionNo || "")}"><strong>${escapeHtml(student.name || "-")}</strong></button></td>
+      <td>${escapeHtml(classInfo.klass || "-")}</td>
+      <td>${escapeHtml(classInfo.section || "-")}</td>
+      <td>${formatRs(fees.monthly)}</td>
+      ${extraCell}
+      <td>${escapeHtml(formatMonthPeriod(fees.months))}</td>
+      <td><strong>${formatRs(fees.sessionTotal)}</strong></td>
+      <td>${formatRs(fees.paid)}</td>
+      <td>${formatRs(fees.due)}</td>
+    </tr>
+  `).join("") || `<tr><td colspan="${columnCount}">${emptyText}</td></tr>`;
+}
+
+function listFeeStudents(searchInputId, includeStudent, getFeeDetails) {
+  const search = String(document.getElementById(searchInputId)?.value || "").trim().toLowerCase();
+  return getActiveStudents()
+    .filter(includeStudent)
+    .filter(student => {
+      if (!search) return true;
+      const classInfo = splitStudentClassSection(student.klass || "");
+      return [student.admissionNo, student.name, classInfo.klass, classInfo.section].join(" ").toLowerCase().includes(search);
+    })
+    .sort((a, b) =>
+      String(a.klass || "").localeCompare(String(b.klass || ""), undefined, {numeric: true}) ||
+      String(a.name || "").localeCompare(String(b.name || ""), undefined, {numeric: true})
+    )
+    .map(student => ({student, classInfo: splitStudentClassSection(student.klass || ""), fees: getFeeDetails(student)}));
+}
+
+function renderTuitionFeeStudents() {
+  const rows = document.getElementById("tuitionFeeStudentRows");
+  if (!rows) return;
+  const tuitionStudents = listFeeStudents("tuitionFeeStudentSearch", studentHasTuitionFee, getTuitionFeeDetails);
+  renderFeeStudentRows(rows, tuitionStudents, "No tuition fee students in this session.", 9);
+  const summary = document.getElementById("tuitionFeeStudentSummary");
+  if (summary) {
+    const monthlyTotal = tuitionStudents.reduce((sum, item) => sum + item.fees.monthly, 0);
+    const sessionTotal = tuitionStudents.reduce((sum, item) => sum + item.fees.sessionTotal, 0);
+    summary.textContent = `Tuition students: ${tuitionStudents.length} | Monthly fees: ${formatRs(monthlyTotal)} | Session total: ${formatRs(sessionTotal)}`;
+  }
+}
+
+function studentHasTransportFee(student = {}) {
+  if (studentTakesTransport(student)) return true;
+  return Number(student.transportFee || 0) > 0;
+}
+
+function getCollectedTransportFeeDetails(student = {}) {
+  const months = getSelectedMonths(student, "transportMonths");
+  const monthly = Number(student.transportFee || 0);
+  const extra = months.reduce((sum, month) => sum + getTransportMonthExtra(student, month), 0);
+  const sessionTotal = months.reduce((sum, month) => sum + getTransportMonthCharge(student, month), 0);
+  const paidRaw = Number(getPaymentAllocationTotals(student.admissionNo || "")["Transport Fees"] || 0);
+  const paid = Math.min(sessionTotal, Math.max(paidRaw, 0));
+  return {
+    months,
+    monthly,
+    extra,
+    sessionTotal,
+    paid,
+    due: Math.max(sessionTotal - paid, 0)
+  };
+}
+
+function renderTransportFeeStudents() {
+  const rows = document.getElementById("transportFeeStudentRows");
+  if (!rows) return;
+  const transportStudents = listFeeStudents("transportFeeStudentSearch", studentHasTransportFee, getCollectedTransportFeeDetails)
+    .map(item => ({...item, extraCell: `<td>${formatRs(item.fees.extra)}</td>`}));
+  renderFeeStudentRows(rows, transportStudents, "No transport students in this session.", 10);
+  const summary = document.getElementById("transportFeeStudentSummary");
+  if (summary) {
+    const monthlyTotal = transportStudents.reduce((sum, item) => sum + item.fees.monthly, 0);
+    const sessionTotal = transportStudents.reduce((sum, item) => sum + item.fees.sessionTotal, 0);
+    summary.textContent = `Transport students: ${transportStudents.length} | Monthly fees: ${formatRs(monthlyTotal)} | Session total: ${formatRs(sessionTotal)}`;
+  }
+}
+
 function renderNonTransportStudents() {
   const rows = document.getElementById("nonTransportStudentRows");
   if (!rows) return;
@@ -12371,6 +13331,52 @@ function renderLedgerDateCell(student, row) {
   `;
 }
 
+function splitAmountAcrossDueMonths(student, row, amount, paymentDate = new Date()) {
+  const allocations = [];
+  let remaining = Number(amount || 0);
+  const months = Array.isArray(row?.months) ? row.months : [];
+  if (!student || !row || remaining <= 0) return allocations;
+  if (!months.length) {
+    allocations.push({head: row.name, amount: remaining});
+    return allocations;
+  }
+  months.forEach(month => {
+    if (remaining <= 0 || !isAcademicMonthOnOrBefore(month, paymentDate)) return;
+    const due = getMonthlyFeeHeadDueAmount(student, row, month);
+    const take = Math.min(due, remaining);
+    if (take <= 0) return;
+    allocations.push({head: row.name, amount: take, month});
+    remaining -= take;
+  });
+  if (remaining > 0) allocations.push({head: "Advance Payment", amount: remaining});
+  return allocations;
+}
+
+function expandMonthlessCollectionItems(student, items, paymentDate = new Date()) {
+  return (items || []).flatMap(item => {
+    if (!item) return [];
+    if (String(item.month || "").trim()) return [item];
+    const row = getLedgerRows(student).find(candidate => candidate.name === item.head);
+    if (!row || !Array.isArray(row.months) || !row.months.length) return [item];
+    const split = splitAmountAcrossDueMonths(student, row, Number(item.amount || 0), paymentDate);
+    if (!split.length) return [item];
+    const fine = Number(item.fine || 0);
+    return split.map((allocation, index) => {
+      const amount = Number(allocation.amount || 0);
+      const appliedFine = index === 0 ? fine : 0;
+      return {
+        ...item,
+        head: allocation.head,
+        month: allocation.month || "",
+        amount,
+        fine: appliedFine,
+        total: amount + appliedFine,
+        date: item.date || formatDateDDMMYYYY(paymentDate)
+      };
+    });
+  });
+}
+
 function collectStudentPayment(student, amount, date, mode, preferredHead = "", fineAmount = 0, preferredMonth = "", receiptNo = "", paymentBreakdown = {}) {
   const totalAmount = Number(amount || 0);
   const discountAmount = Number(paymentBreakdown.discountAmount || 0);
@@ -12382,14 +13388,18 @@ function collectStudentPayment(student, amount, date, mode, preferredHead = "", 
   const preferredRow = feeItems.find(row => row.name === preferredHead && row.due > 0);
   if (preferredRow) {
     const collected = Math.min(preferredRow.due, remainingAmount);
-    allocations.push({head: preferredRow.name, amount: collected, month: preferredMonth || undefined});
+    if (preferredMonth) {
+      allocations.push({head: preferredRow.name, amount: collected, month: preferredMonth});
+    } else {
+      allocations.push(...splitAmountAcrossDueMonths(student, preferredRow, collected, date));
+    }
     remainingAmount -= collected;
   }
   feeItems.forEach(row => {
     if (remainingAmount <= 0 || row.due <= 0) return;
     if (preferredRow && row.name === preferredRow.name) return;
     const collected = Math.min(row.due, remainingAmount);
-    allocations.push({head: row.name, amount: collected});
+    allocations.push(...splitAmountAcrossDueMonths(student, row, collected, date));
     remainingAmount -= collected;
   });
   if (remainingAmount > 0) allocations.push({head: "Advance Payment", amount: remainingAmount});
@@ -12592,30 +13602,19 @@ function getCombinedCollectionItems(student, month, paymentDate = new Date(), in
           return rowMonthIndex >= 0 && rowMonthIndex <= selectedMonthIndex;
         })
         : [month];
-      if (row.name === "Tuition Fee") {
-        return collectMonths.map(collectMonth => {
-          const paid = getTuitionMonthPaidInfo(student, row, collectMonth);
-          const amount = Math.max(Number(row.monthlyAmount || 0) - Number(paid.tuition || 0), 0);
-          const fine = getTuitionMonthCollectFineDue(student, row, collectMonth, parseDateDDMMYYYY(paymentDate));
-          return amount + fine > 0
-            ? {head: row.name, month: collectMonth, amount, fine, total: amount + fine, partial: Number(paid.tuition || 0) > 0 && amount > 0}
-            : null;
-        });
-      }
-      if (row.name === "Transport Fees") {
-        return collectMonths.map(collectMonth => {
-          const paid = getTransportMonthPaidInfo(student, row, collectMonth);
-          const amount = Math.max(Number(row.monthlyAmount || 0) - Number(paid.transport || 0), 0);
-          const fine = getTransportMonthCollectFineDue(student, row, collectMonth, parseDateDDMMYYYY(paymentDate));
-          return amount + fine > 0
-            ? {head: row.name, month: collectMonth, amount, fine, total: amount + fine, partial: Number(paid.transport || 0) > 0 && amount > 0}
-            : null;
-        });
-      }
-      const paidMonths = getPaidLedgerMonths(student, row);
-      if (paidMonths.has(month)) return null;
-      const amount = Number(row.monthlyAmount || 0);
-      return amount > 0 ? {head: row.name, month, amount, fine: 0, total: amount, partial: isLedgerMonthPartiallyPaid(student, row, month)} : null;
+      return collectMonths.map(collectMonth => {
+        const amount = getMonthlyFeeHeadDueAmount(student, row, collectMonth);
+        const monthlyAmount = row.name === "Transport Fees" ? getTransportMonthCharge(student, collectMonth) : Number(row.monthlyAmount || 0);
+        const paidAmount = Math.max(monthlyAmount - amount, 0);
+        const fine = row.name === "Tuition Fee"
+          ? getTuitionMonthCollectFineDue(student, row, collectMonth, parseDateDDMMYYYY(paymentDate))
+          : row.name === "Transport Fees"
+            ? getTransportMonthCollectFineDue(student, row, collectMonth, parseDateDDMMYYYY(paymentDate))
+            : 0;
+        return amount + fine > 0
+          ? {head: row.name, month: collectMonth, amount, fine, total: amount + fine, partial: paidAmount > 0 && amount > 0}
+          : null;
+      });
     })
     .filter(item => item && item.total > 0);
 }
@@ -12639,25 +13638,80 @@ function updateCombinedCollectionTotals() {
   document.getElementById("combinedBalance").textContent = formatRs(Math.max(payable - paidNow, 0));
 }
 
-function renderCombinedCollectionItems() {
+function renderCombinedCollectionItems(options = {}) {
   const admissionNo = combinedCollectionForm.elements.admissionNo.value;
   const month = combinedCollectionForm.elements.month.value;
   const student = findActiveStudentByAdmissionOrName(admissionNo);
   const date = combinedCollectionForm.elements.date.value || new Date();
   const includePriorTuitionDue = combinedCollectionForm.dataset.includePriorTuitionDue === "1";
+  const previousSelection = {};
+  if (options.preserveSelection) {
+    combinedCollectionForm.querySelectorAll("[data-combined-fee]").forEach(input => {
+      previousSelection[`${input.dataset.head}__${input.dataset.month}`] = input.checked;
+    });
+  }
   const items = getCombinedCollectionItems(student, month, date, includePriorTuitionDue);
-  document.getElementById("combinedFeeItems").innerHTML = items.map((item, index) => `
+  document.getElementById("combinedFeeItems").innerHTML = items.map((item, index) => {
+    const extra = item.head === "Transport Fees" ? getTransportMonthExtra(student, item.month) : 0;
+    const extraLabel = extra > 0 ? ` + extra ${formatRs(extra)}` : "";
+    const selectionKey = `${item.head}__${item.month}`;
+    const checked = options.preserveSelection && Object.prototype.hasOwnProperty.call(previousSelection, selectionKey)
+      ? previousSelection[selectionKey]
+      : true;
+    return `
     <div class="combined-fee-row ${item.partial ? "partial-fee-row" : ""}">
       <label>
-        <input data-combined-fee type="checkbox" value="${index}" data-head="${escapeHtml(item.head)}" data-month="${escapeHtml(item.month)}" data-amount="${item.amount}" data-fine="${item.fine}" data-total="${item.total}" checked />
-        <span>${escapeHtml(item.head)}${item.month ? ` (${escapeHtml(item.month)})` : ""}</span>
+        <input data-combined-fee type="checkbox" value="${index}" data-head="${escapeHtml(item.head)}" data-month="${escapeHtml(item.month)}" data-amount="${item.amount}" data-fine="${item.fine}" data-total="${item.total}" ${checked ? "checked" : ""} />
+        <span>${escapeHtml(item.head)}${item.month ? ` (${escapeHtml(item.month)})` : ""}${extraLabel}</span>
       </label>
       <span>${formatRs(item.amount)}</span>
       <span data-combined-fine-display>${formatRs(item.fine)}</span>
       <strong data-combined-total-display>${formatRs(item.total)}</strong>
     </div>
-  `).join("") || `<div class="combined-fee-row"><span>No monthly dues found for ${escapeHtml(month)}.</span><span>-</span><span>-</span><strong>Rs. 0</strong></div>`;
+  `;
+  }).join("") || `<div class="combined-fee-row"><span>No monthly dues found for ${escapeHtml(month)}.</span><span>-</span><span>-</span><strong>Rs. 0</strong></div>`;
+  syncTransportExtraChargeField();
   updateCombinedCollectionTotals();
+}
+
+function syncTransportExtraChargeField() {
+  const field = document.getElementById("transportExtraChargeField");
+  const input = combinedCollectionForm?.elements?.transportExtraAmount;
+  if (!field || !input) return;
+  const student = findActiveStudentByAdmissionOrName(combinedCollectionForm.elements.admissionNo.value);
+  const month = combinedCollectionForm.elements.month.value;
+  const canShow = combinedCollectionForm.dataset.singleCollection !== "1"
+    && !combinedCollectionForm.dataset.editPaymentReceipt
+    && student
+    && month
+    && getSelectedMonths(student, "transportMonths").includes(month);
+  field.hidden = !canShow;
+  if (canShow && document.activeElement !== input) input.value = getTransportMonthExtra(student, month) || "";
+  if (!canShow) input.value = "";
+}
+
+function applyTransportExtraChargeFromForm() {
+  const student = findActiveStudentByAdmissionOrName(combinedCollectionForm.elements.admissionNo.value);
+  const month = combinedCollectionForm.elements.month.value;
+  if (!student || !month || combinedCollectionForm.dataset.singleCollection === "1" || combinedCollectionForm.dataset.editPaymentReceipt) return;
+  setTransportMonthExtra(student, month, combinedCollectionForm.elements.transportExtraAmount?.value);
+}
+
+function rememberTransportExtrasForCollection(student) {
+  combinedCollectionForm.dataset.transportExtraBackup = JSON.stringify(student?.transportMonthExtras || {});
+  delete combinedCollectionForm.dataset.transportExtraCommitted;
+}
+
+function restoreAbandonedTransportExtras() {
+  if (combinedCollectionForm.dataset.transportExtraCommitted === "1") return;
+  const student = findActiveStudentByAdmissionOrName(combinedCollectionForm.elements.admissionNo.value);
+  if (!student || !combinedCollectionForm.dataset.transportExtraBackup) return;
+  try {
+    const backup = JSON.parse(combinedCollectionForm.dataset.transportExtraBackup);
+    student.transportMonthExtras = backup && typeof backup === "object" ? backup : {};
+  } catch (error) {
+    student.transportMonthExtras = {};
+  }
 }
 
 function renderCombinedCollectionEditItems(payment) {
@@ -12701,6 +13755,7 @@ function renderCombinedCollectionEditItems(payment) {
       <strong data-combined-total-display>${formatRs(item.total)}</strong>
     </div>
   `).join("") || `<div class="combined-fee-row"><span>No payment rows found.</span><span>-</span><span>-</span><strong>Rs. 0</strong></div>`;
+  syncTransportExtraChargeField();
   updateCombinedCollectionTotals();
 }
 
@@ -12716,6 +13771,7 @@ function renderSingleCollectionItem(item) {
       <strong data-combined-total-display>${formatRs(item.total)}</strong>
     </div>
   `;
+  syncTransportExtraChargeField();
   updateCombinedCollectionTotals();
 }
 
@@ -12735,6 +13791,7 @@ function openCombinedCollectionPopup(admissionNo, month, options = {}) {
   combinedCollectionForm.elements.month.value = month;
   combinedCollectionForm.elements.date.value = formatDateDDMMYYYY(new Date());
   combinedCollectionForm.elements.receiptNo.value = getNextReceiptNo();
+  rememberTransportExtrasForCollection(student);
   document.getElementById("combinedAdmissionNo").textContent = student.admissionNo || "-";
   document.getElementById("combinedStudentName").textContent = student.name || "-";
   document.getElementById("combinedStudentClass").textContent = student.klass || "-";
@@ -12804,6 +13861,7 @@ function openCombinedCollectionEditPopup(student, payment) {
 }
 
 function closeCombinedCollectionPopup() {
+  restoreAbandonedTransportExtras();
   combinedCollectionModal.setAttribute("aria-hidden", "true");
   closeDatePickerPopover();
   delete combinedCollectionForm.dataset.editPaymentReceipt;
@@ -13460,6 +14518,7 @@ function getPaymentHealthRecords() {
 }
 
 function getSystemHealthReport() {
+  collapseCollectedPaymentKeys(collectedPayments);
   const issues = [];
   const setupIssues = getSecurityReadinessIssues();
   setupIssues.forEach(issue => addHealthIssue(issues, "Setup Pending", issue, "Core setup is not complete yet.", "info"));
@@ -13484,8 +14543,9 @@ function getSystemHealthReport() {
       addHealthIssue(issues, "Payment Integrity", "Payment without receipt number", `${admissionNo || "Unknown student"} has a payment with no receipt no.`, "danger");
       return;
     }
+    const owner = normalizeAdmissionNo(admissionNo) || String(admissionNo || "").trim();
     if (!receiptOwners.has(receipt)) receiptOwners.set(receipt, new Set());
-    receiptOwners.get(receipt).add(admissionNo);
+    receiptOwners.get(receipt).add(owner);
     const allocationsTotal = (payment.allocations || []).reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0);
     const paidSplit = Number(payment.bankAmount || 0) + Number(payment.cashAmount || 0);
     const savedAmount = Number(payment.amount || 0);
@@ -13917,8 +14977,9 @@ function getSmartDataEngineReport() {
       addSmartEngineIssue(issues, "Payment Safety", "Payment without receipt number", `${admissionNo || "Unknown student"} | ${feeHead || "Unknown fee head"}`, "danger", "Receipt number should be present before any reconciliation or delete action.");
     } else {
       receiptSet.add(receipt);
+      const owner = normalizeAdmissionNo(admissionNo) || String(admissionNo || "").trim() || "unknown";
       if (!receiptOwners.has(receipt)) receiptOwners.set(receipt, new Set());
-      receiptOwners.get(receipt).add(admissionNo || "unknown");
+      receiptOwners.get(receipt).add(owner);
     }
 
     if (isMonthlySmartFeeHead(feeHead) && !month) {
@@ -14378,6 +15439,7 @@ function renderRolePermissionHealth() {
 }
 
 function getDuplicateReceiptGroups() {
+  collapseCollectedPaymentKeys(collectedPayments);
   const sessionPayments = collectedPayments[activeSession] || {};
   const groups = new Map();
   Object.entries(sessionPayments).forEach(([admissionNo, payments]) => {
@@ -14547,9 +15609,9 @@ async function pullBackendStateIfChanged(showMessage = false) {
     const payload = await stateResponse.json();
     const backendState = payload?.state || {};
     if (!backendState || !Object.keys(backendState).length) return;
+    rememberServerCollectedPayments(backendState.collectedPayments || {});
     const localSnapshot = getAppStateSnapshot();
     const mergedState = mergeSetupSafeState(backendState, localSnapshot);
-    const shouldResaveSetup = hasSetupSafeMergeChanges(mergedState, backendState);
     backendHydrating = true;
     backendLastUpdatedAt = payload?.updated_at || serverUpdatedAt || backendLastUpdatedAt;
     localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedState));
@@ -14557,7 +15619,9 @@ async function pullBackendStateIfChanged(showMessage = false) {
     const restoredStaff = await hydrateStaffFromBackendModule();
     refreshAllAfterSecurityClean();
     backendHydrating = false;
-    if (restoredStaff || shouldResaveSetup) queueBackendSave(getAppStateSnapshot());
+    // Never auto-resave setup diffs on pull — that causes multi-role 409 storms
+    // and keeps other roles stuck on "Saving..." so they never see new entries.
+    if (restoredStaff) queueBackendSave(getAppStateSnapshot());
     if (showMessage) showToast("Latest database data synced.");
   } catch (error) {
     markBackendConnectionIssue();
@@ -14598,16 +15662,16 @@ async function initializeBackendSync() {
     const backendState = payload?.state || {};
     backendLastUpdatedAt = payload?.updated_at || "";
     if (!flushedPending && backendState && Object.keys(backendState).length) {
+      rememberServerCollectedPayments(backendState.collectedPayments || {});
       const localSnapshot = getAppStateSnapshot();
       const mergedState = mergeSetupSafeState(backendState, localSnapshot);
-      const shouldResaveSetup = hasSetupSafeMergeChanges(mergedState, backendState);
       backendHydrating = true;
       localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedState));
       applySavedState(mergedState);
       const restoredStaff = await hydrateStaffFromBackendModule();
       refreshAllAfterSecurityClean();
       backendHydrating = false;
-      if (restoredStaff || shouldResaveSetup) queueBackendSave(getAppStateSnapshot());
+      if (restoredStaff) queueBackendSave(getAppStateSnapshot());
       showToast("Backend database connected.");
     } else if (!backendState || !Object.keys(backendState).length) {
       queueBackendSave(getAppStateSnapshot());
@@ -14845,6 +15909,16 @@ document.getElementById("globalSearch").addEventListener("input", () => {
 });
 
 document.getElementById("studentClassFilter")?.addEventListener("change", renderStudents);
+document.getElementById("promoteFromSession")?.addEventListener("change", renderPromoteStudents);
+document.getElementById("promoteToSession")?.addEventListener("change", renderPromoteStudents);
+document.getElementById("promoteClassFilter")?.addEventListener("change", renderPromoteStudents);
+document.getElementById("promoteSelectAll")?.addEventListener("change", event => {
+  const checked = Boolean(event.target.checked);
+  document.querySelectorAll("[data-promote-admission]").forEach(input => {
+    input.checked = checked;
+  });
+});
+document.getElementById("promoteSelectedStudents")?.addEventListener("click", promoteSelectedStudents);
 document.getElementById("studentTransportClassFilter")?.addEventListener("change", renderStudentTransportFees);
 document.getElementById("studentTransportFeeRows")?.addEventListener("change", event => {
   const input = event.target.closest("[data-transport-fee-match]");
@@ -15198,11 +16272,14 @@ document.getElementById("routePickupStudentDetails")?.addEventListener("click", 
 });
 
 sessionSelect.addEventListener("change", () => {
-  activeSession = sessionSelect.value;
+  commitActiveSession(sessionSelect.value);
   saveAppState();
   setNextReceiptNo();
   renderFinanceSession();
   renderFeeBook();
+  renderStudents();
+  renderPromoteStudents();
+  renderActiveView(document.querySelector(".view.active")?.id || "dashboard");
   showToast(`Session ${activeSession} loaded.`);
 });
 
@@ -15210,7 +16287,7 @@ document.getElementById("addSession").addEventListener("click", () => {
   const cleanName = newSessionInput.value.trim();
   if (!cleanName) return;
   if (financeSessions[cleanName]) {
-    activeSession = cleanName;
+    commitActiveSession(cleanName);
     saveAppState();
     setNextReceiptNo();
     renderSessions();
@@ -15232,7 +16309,7 @@ document.getElementById("addSession").addEventListener("click", () => {
     feeGroups: [],
     dues: []
   };
-  activeSession = cleanName;
+  commitActiveSession(cleanName);
   saveAppState();
   setNextReceiptNo();
   renderSessions();
@@ -16128,6 +17205,7 @@ staffDetailsForm.addEventListener("submit", event => {
   const existingIndex = staffMembers.findIndex(item => item.staffId.toLowerCase() === staff.staffId.toLowerCase());
   const existingStaff = existingIndex >= 0 ? staffMembers[existingIndex] : {};
   staff.status = existingStaff.status || "Active";
+  if (isStaffDisabled(staff) && existingStaff.disabledAt) staff.disabledAt = existingStaff.disabledAt;
   staff.biometricId = staff.biometricId || existingStaff.biometricId || "";
   staff.assignedClass = existingStaff.assignedClass || "";
   staff.assignedClassName = existingStaff.assignedClassName || "";
@@ -16814,6 +17892,10 @@ document.getElementById("bankBookClearFilters")?.addEventListener("click", () =>
   renderBankBook();
 });
 
+document.getElementById("dayBoarderSearch")?.addEventListener("input", renderDayBoarders);
+document.getElementById("roboticsStudentSearch")?.addEventListener("input", renderRoboticsStudents);
+document.getElementById("tuitionFeeStudentSearch")?.addEventListener("input", renderTuitionFeeStudents);
+document.getElementById("transportFeeStudentSearch")?.addEventListener("input", renderTransportFeeStudents);
 document.getElementById("cashBookDateFilter")?.addEventListener("change", renderCashBook);
 document.getElementById("cashBookFeeHeadFilter")?.addEventListener("change", renderCashBook);
 document.getElementById("cashBookSearchInput")?.addEventListener("input", renderCashBook);
@@ -17043,6 +18125,8 @@ classTimetableForm.addEventListener("submit", event => {
   const className = String(classTimetableForm.elements.className?.value || "").trim();
   const sectionName = String(classTimetableForm.elements.sectionName?.value || "").trim();
   const day = String(classTimetableForm.elements.day?.value || activeTimetableDay || "Monday");
+  const classSection = `${className} ${sectionName}`.trim();
+  if (day !== "Monday") fillBuilderRoomsFromMonday(classSection);
   const validRows = timetableBuilderRows.filter(row => row.subject || row.teacher || row.startTime || row.endTime || row.room);
   if (!className || !sectionName || !day) {
     showToast("Class, section and day required.");
@@ -17056,7 +18140,6 @@ classTimetableForm.addEventListener("submit", event => {
     showToast("If timing is entered, both time from and time to are required.");
     return;
   }
-  const classSection = `${className} ${sectionName}`.trim();
   for (let index = classTimetableEntries.length - 1; index >= 0; index -= 1) {
     if (classTimetableEntries[index].classSection === classSection && classTimetableEntries[index].day === day) {
       markTimetableEntryDeleted(classTimetableEntries[index].id);
@@ -17084,21 +18167,27 @@ classTimetableForm.addEventListener("submit", event => {
     note: ""
   }));
   classTimetableEntries.unshift(...entries);
+  if (day === "Monday") fillSavedOtherDayRoomsFromMonday(classSection);
   const saved = saveAppState();
   renderClassTimetable();
   renderClassTimetableOptions();
-  if (!saved) {
-    renderTimetableBuilderRows();
-    renderTimetableBuilderSavedEntries();
-    renderTeacherTimetable();
-    return;
-  }
-  timetableBuilderRows = [createTimetableBuilderRow()];
-  timetableIntervalMap = {};
-  renderTimetableBuilderRows();
-  renderTimetableBuilderSavedEntries();
+  // Keep the just-saved day loaded in the builder so room/subject edits do not look wiped.
+  loadTimetableBuilderForSelection({loadExisting: true});
   renderTeacherTimetable();
+  if (!saved) return;
   showToast(`${classSection} ${day} timetable saved.`);
+});
+
+// Enter in Room / time fields must not accidentally submit and clear the builder.
+classTimetableForm.addEventListener("keydown", event => {
+  if (event.key !== "Enter") return;
+  const target = event.target;
+  if (!(target instanceof HTMLElement)) return;
+  if (target.matches("textarea, button, [type='submit']")) return;
+  event.preventDefault();
+  if (target.matches("[name='quickRoom'], [name='periodStartTime'], [name='periodDuration'], [name='periodInterval']")) {
+    applyTimetableQuickParameters();
+  }
 });
 
 classTimetableForm.elements.className.addEventListener("change", () => {
@@ -17106,12 +18195,21 @@ classTimetableForm.elements.className.addEventListener("change", () => {
   renderClassTimetableOptions();
   loadTimetableBuilderForSelection();
 });
-classTimetableForm.elements.sectionName.addEventListener("change", loadTimetableBuilderForSelection);
+classTimetableForm.elements.sectionName.addEventListener("change", () => {
+  syncTimetableBuilderRowsFromDom();
+  loadTimetableBuilderForSelection();
+});
 document.getElementById("openClassTimetableBuilder").addEventListener("click", () => setClassTimetableBuilderVisible(true));
 document.getElementById("closeClassTimetableBuilder").addEventListener("click", () => setClassTimetableBuilderVisible(false));
 document.getElementById("addTimetableRow").addEventListener("click", () => {
   syncTimetableBuilderRowsFromDom();
   timetableBuilderRows.push(createTimetableBuilderRow());
+  const className = String(classTimetableForm.elements.className?.value || "").trim();
+  const sectionName = String(classTimetableForm.elements.sectionName?.value || "").trim();
+  const day = String(classTimetableForm.elements.day?.value || activeTimetableDay || "Monday");
+  if (day !== "Monday" && className && sectionName) {
+    fillBuilderRoomsFromMonday(`${className} ${sectionName}`.trim());
+  }
   renderTimetableBuilderRows();
 });
 document.getElementById("applyTimetableQuick").addEventListener("click", applyTimetableQuickParameters);
@@ -17135,6 +18233,7 @@ document.getElementById("timetableIntervalList").addEventListener("click", event
 document.getElementById("classTimetableDayTabs").addEventListener("click", event => {
   const button = event.target.closest("[data-timetable-day]");
   if (!button) return;
+  syncTimetableBuilderRowsFromDom();
   activeTimetableDay = button.dataset.timetableDay || "Monday";
   classTimetableForm.elements.day.value = activeTimetableDay;
   const savedDayFilter = document.getElementById("classTimetableSavedDayFilter");
@@ -17278,8 +18377,25 @@ admissionForm.addEventListener("submit", event => {
   const transportChanged = studentTakesTransport(previousStudent || {}) !== studentTakesTransport(studentData);
   if (transportChanged || studentTakesTransport(studentData)) requestSmartBusSyncAfterSave();
   clearStudentDeletedMark(admissionNo);
-  if (editIndex >= 0) students[editIndex] = {...students[editIndex], ...studentData};
-  else students.unshift(studentData);
+  if (editIndex >= 0) {
+    students[editIndex] = {
+      ...students[editIndex],
+      ...studentData,
+      sessionEnrollments: previousStudent?.sessionEnrollments || {}
+    };
+    enrollStudentInSession(students[editIndex], activeSession, {
+      klass: studentData.klass,
+      studentType,
+      origin: getStudentSessionEnrollment(students[editIndex], activeSession)?.origin || "admission"
+    });
+  } else {
+    enrollStudentInSession(studentData, activeSession, {
+      klass: studentData.klass,
+      studentType,
+      origin: "admission"
+    });
+    students.unshift(studentData);
+  }
 
   saveAppState();
   renderStudents();
@@ -17453,6 +18569,10 @@ document.addEventListener("change", event => {
 
 combinedCollectionForm.addEventListener("input", event => {
   if (["bankAmount", "cashAmount", "discountAmount"].includes(event.target.name)) updateCombinedCollectionTotals();
+  if (event.target.name === "transportExtraAmount") {
+    applyTransportExtraChargeFromForm();
+    renderCombinedCollectionItems({preserveSelection: true});
+  }
 });
 
 receiptPreviewBody.addEventListener("change", event => {
@@ -17576,6 +18696,10 @@ combinedCollectionForm.addEventListener("submit", async event => {
     return;
   }
   const student = findActiveStudentByAdmissionOrName(form.elements.admissionNo.value);
+  applyTransportExtraChargeFromForm();
+  if (student && form.dataset.singleCollection !== "1" && !form.dataset.editPaymentReceipt) {
+    renderCombinedCollectionItems({preserveSelection: true});
+  }
   const selected = [...form.querySelectorAll("[data-combined-fee]:checked")].map(input => {
     const appliedDate = formatDateDDMMYYYY(form.elements.date.value || new Date());
     return {
@@ -17635,7 +18759,7 @@ combinedCollectionForm.addEventListener("submit", async event => {
   try {
     const useAppendApi = await ensureFeeAppendApiEnabled();
     if (editingReceipt) deletePaymentByReceipt(student.admissionNo, editingReceipt, editingPaymentId);
-    const payment = collectCombinedStudentPayment(student, selected, form.elements.date.value, receiptNo, {
+    const payment = collectCombinedStudentPayment(student, expandMonthlessCollectionItems(student, selected, form.elements.date.value), form.elements.date.value, receiptNo, {
       bankAmount,
       cashAmount,
       discountAmount,
@@ -17665,6 +18789,7 @@ combinedCollectionForm.addEventListener("submit", async event => {
       saveAppState();
       showToast(`Combined receipt ${payment.receipt} ${editingReceipt ? "updated" : "saved"}.`);
     }
+    combinedCollectionForm.dataset.transportExtraCommitted = "1";
     renderFeeBook(student.admissionNo);
     renderStudentFeeCounter(student.admissionNo);
     renderDueFeesSearch();
@@ -17987,7 +19112,9 @@ document.getElementById("homeworkRows")?.addEventListener("click", event => {
   const item = homework[index];
   if (!item) return;
   if (!confirm(`Delete homework ${item.className || ""} - ${item.subject || ""}?`)) return;
+  const removedId = String(item.id || "").trim();
   homework.splice(index, 1);
+  if (removedId) deletedHomeworkIds[removedId] = new Date().toISOString();
   saveAppState();
   renderHomeworkModule();
   showToast("Homework deleted.");
@@ -18194,6 +19321,7 @@ document.body.addEventListener("click", event => {
   const deleteFeeGroup = event.target.closest("[data-delete-fee-group]");
   const editStaff = event.target.closest("[data-edit-staff]");
   const disableStaff = event.target.closest("[data-disable-staff]");
+  const enableStaff = event.target.closest("[data-enable-staff]");
   const deleteStaff = event.target.closest("[data-delete-staff]");
   const editDepartment = event.target.closest("[data-edit-department]");
   const editRole = event.target.closest("[data-edit-role]");
@@ -18266,14 +19394,32 @@ document.body.addEventListener("click", event => {
   }
   if (disableStaff) {
     const staff = staffMembers.find(item => item.staffId === disableStaff.dataset.disableStaff);
-    if (staff) {
-      staff.status = staff.status === "Disabled" ? "Active" : "Disabled";
-      saveAppState();
+    if (staff && !isStaffDisabled(staff)) {
+      staff.status = "Disabled";
+      staff.disabledAt = new Date().toISOString();
+      if (!saveAppState()) return;
       renderStaffDetails();
+      renderDisabledStaff();
       renderHrSetup();
       renderTeacherIdCardModule();
       renderUserAccessSettings();
-      showToast(`${staff.name} ${staff.status === "Disabled" ? "disabled" : "enabled"}.`);
+      setView("disabledStaff");
+      showToast(`${staff.name} moved to Disabled Staff.`);
+    }
+  }
+  if (enableStaff) {
+    const staff = staffMembers.find(item => item.staffId === enableStaff.dataset.enableStaff);
+    if (staff && isStaffDisabled(staff)) {
+      staff.status = "Active";
+      delete staff.disabledAt;
+      if (!saveAppState()) return;
+      renderStaffDetails();
+      renderDisabledStaff();
+      renderHrSetup();
+      renderTeacherIdCardModule();
+      renderUserAccessSettings();
+      setView("staffDetails");
+      showToast(`${staff.name} is back in Staff Details.`);
     }
   }
   if (deleteStaff) {
@@ -18808,6 +19954,7 @@ document.getElementById("studentAbsenceClear")?.addEventListener("click", () => 
 });
 
 loadAppState();
+if (migrateAllStudentSessionEnrollments()) saveAppState();
 refreshBankAccountSelectors();
 applyProductionCleanSeedOnce();
 setNextReceiptNo();

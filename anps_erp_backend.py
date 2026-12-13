@@ -22,6 +22,14 @@ from anps_bsfv_outbox import (
     initialize_outbox,
     pilot_metrics,
 )
+from anps_db import (
+    connect,
+    database_label,
+    db_error_types,
+    table_exists,
+    table_has_column,
+    using_postgres,
+)
 
 try:
     from google.auth.transport.requests import Request as GoogleAuthRequest
@@ -84,26 +92,7 @@ DEFAULT_SCHOOL_NAME = os.environ.get("ANPS_DEFAULT_SCHOOL_NAME", "Alfred Nobel P
 SESSION_TTL_DAYS = 7
 EMERGENCY_STAFF_RESTORE_ENABLED = os.environ.get("ANPS_EMERGENCY_STAFF_RESTORE_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
 AUTO_STAFF_BACKUP_RESTORE_ENABLED = os.environ.get("ANPS_AUTO_STAFF_BACKUP_RESTORE_ENABLED", "").strip().lower() in {"1", "true", "yes", "on"}
-FEE_APPEND_API_ENABLED = os.environ.get("ANPS_FEE_APPEND_API", "").strip().lower() in {"1", "true", "yes", "on"}
-_WRITE_DISABLED_RAW = os.environ.get("ANPS_WRITE_DISABLED", "").strip().lower()
-if _WRITE_DISABLED_RAW in {"1", "true", "yes", "on"}:
-    WRITE_DISABLED = True
-elif _WRITE_DISABLED_RAW in {"0", "false", "no", "off"}:
-    WRITE_DISABLED = False
-else:
-    # Render-hosted copies default to read-only so forgotten bookmarks cannot dual-write.
-    WRITE_DISABLED = (
-        os.environ.get("RENDER", "").strip().lower() in {"1", "true", "yes", "on"}
-        or bool(os.environ.get("RENDER_SERVICE_ID", "").strip())
-    )
-WRITE_DISABLED_MESSAGE = (
-    os.environ.get("ANPS_WRITE_DISABLED_MESSAGE", "").strip()
-    or "This Render copy is in maintenance (read-only). Use https://anps.thebrainerp.com for live work."
-)
-CANONICAL_LIVE_HOST = (
-    os.environ.get("ANPS_CANONICAL_LIVE_HOST", "").strip().rstrip("/")
-    or "https://anps.thebrainerp.com"
-)
+FEE_APPEND_API_ENABLED = True  # fee-save-1s
 STATE_IO_LOCK = threading.RLock()
 EMERGENCY_STAFF_RESTORE_SEED = []
 TENANT_TABLES = {
@@ -207,8 +196,11 @@ def create_session_token(user):
         with connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO auth_sessions (token, user_json, expires_at)
+                INSERT INTO auth_sessions (token, user_json, expires_at)
                 VALUES (?, ?, ?)
+                ON CONFLICT(token) DO UPDATE SET
+                    user_json = excluded.user_json,
+                    expires_at = excluded.expires_at
                 """,
                 (token, json.dumps(user_data, ensure_ascii=False, separators=(",", ":")), expires_at),
             )
@@ -1091,13 +1083,16 @@ def normalize_lookup(value=""):
 
 
 def smart_bus_student_takes_transport(student):
-    if not isinstance(student, dict) or student.get("disabled"):
-        return False
     services = student.get("otherServices") if isinstance(student.get("otherServices"), list) else []
+    try:
+        transport_fee = float(student.get("transportFee") or 0)
+    except (TypeError, ValueError):
+        transport_fee = 0
     return bool(
         student.get("transportRequired") or
         "Transport" in services or
-        "Special/Custom" in services
+        "Special/Custom" in services or
+        transport_fee > 0
     )
 
 
@@ -1287,26 +1282,9 @@ def sync_smart_bus_master_data():
     }
 
 
-def connect():
-    conn = sqlite3.connect(DB_PATH, timeout=20)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 5000")
-    conn.execute("PRAGMA foreign_keys = ON")
-    return conn
-
-
-def table_has_column(conn, table, column):
-    return any(row["name"] == column for row in conn.execute(f"PRAGMA table_info({table})").fetchall())
-
-
 def ensure_tenant_columns(conn):
     for table in sorted(TENANT_TABLES):
-        exists = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
-            (table,),
-        ).fetchone()
-        if not exists:
+        if not table_exists(conn, table):
             continue
         if not table_has_column(conn, table, "school_id"):
             conn.execute(f"ALTER TABLE {table} ADD COLUMN school_id TEXT DEFAULT '{DEFAULT_SCHOOL_ID}'")
@@ -1676,7 +1654,9 @@ def init_db():
         )
         ensure_default_school_row(conn)
         ensure_tenant_columns(conn)
-        initialize_outbox(conn)
+        # BSFV outbox DDL uses SQLite trigger scripts; Postgres port is a follow-up.
+        if not using_postgres():
+            initialize_outbox(conn)
         conn.execute(
             """
             INSERT INTO schema_meta (key, value, updated_at)
@@ -1687,6 +1667,8 @@ def init_db():
             """,
             (str(DB_SCHEMA_VERSION),),
         )
+        # Postgres DDL is transactional; commit before read_state opens a new connection.
+        conn.commit()
         state = read_state()
         if state:
             sync_state_tables(conn, state)
@@ -1855,6 +1837,86 @@ def live_payment_list(payments, deleted_map, session, admission_no):
     ]
 
 
+def payment_admission_norm(value):
+    """Student identity for receipt owners. Matches the screen's normalizeAdmissionNo."""
+    clean = re.sub(r"\s*/\s*", "/", str(value or "").strip())
+    clean = re.sub(r"\s+", "", clean)
+    match = re.match(r"^(anps-adm/[^/]+/)(.+)$", clean, re.IGNORECASE)
+    if match:
+        serial = match.group(2).strip()
+        canonical_serial = str(int(serial)) if serial.isdigit() else serial.lower()
+        return f"{match.group(1).lower()}{canonical_serial}"
+    return clean.lower()
+
+
+def payment_keep_identity(payment):
+    if not isinstance(payment, dict):
+        return ""
+    payment_id = str(payment.get("id") or "").strip()
+    if payment_id:
+        return f"id:{payment_id}"
+    receipt = str(payment.get("receipt") or "").strip().lower()
+    return f"receipt:{receipt}" if receipt else ""
+
+
+def preferred_payment_admission_key(keys, students=None):
+    keys = [str(key) for key in (keys or []) if str(key or "").strip()]
+    if not keys:
+        return ""
+    normalized = payment_admission_norm(keys[0])
+    for student in students or []:
+        if not isinstance(student, dict):
+            continue
+        admission = str(student.get("admissionNo") or student.get("id") or student.get("admission_no") or "").strip()
+        if admission and payment_admission_norm(admission) == normalized:
+            return admission
+    for key in keys:
+        if not re.search(r"\s", key) and payment_admission_norm(key) == normalized:
+            return key
+    stripped = re.sub(r"\s+", "", re.sub(r"\s*/\s*", "/", keys[0].strip()))
+    return stripped or keys[0]
+
+
+def collapse_collected_payment_keys(collected, students=None):
+    """One owner key per student. Same payment id on another spacing of the admission stays put."""
+    if not isinstance(collected, dict):
+        return {} if collected is None else collected
+    students = students if isinstance(students, list) else []
+    for session_rows in collected.values():
+        if not isinstance(session_rows, dict):
+            continue
+        groups = {}
+        for key in list(session_rows.keys()):
+            norm = payment_admission_norm(key) or str(key or "").strip()
+            if norm:
+                groups.setdefault(norm, []).append(key)
+        for keys in groups.values():
+            canonical = preferred_payment_admission_key(keys, students)
+            if not canonical:
+                continue
+            if not isinstance(session_rows.get(canonical), list):
+                session_rows[canonical] = []
+            seen = set()
+            for payment in session_rows[canonical]:
+                identity = payment_keep_identity(payment)
+                if identity:
+                    seen.add(identity)
+            for key in keys:
+                if key == canonical:
+                    continue
+                for payment in session_rows.get(key) or []:
+                    if not isinstance(payment, dict):
+                        continue
+                    identity = payment_keep_identity(payment)
+                    if identity and identity in seen:
+                        continue
+                    if identity:
+                        seen.add(identity)
+                    session_rows[canonical].append(payment)
+                session_rows.pop(key, None)
+    return collected
+
+
 def merge_collected_payments(server_collected, incoming_collected, deleted_map=None):
     if not isinstance(server_collected, dict):
         server_collected = {}
@@ -1871,7 +1933,7 @@ def merge_collected_payments(server_collected, incoming_collected, deleted_map=N
                 live_payment_list(server_session.get(admission_no) or [], deleted_map, session, admission_no),
                 live_payment_list(incoming_session.get(admission_no) or [], deleted_map, session, admission_no),
             )
-    return merged
+    return collapse_collected_payment_keys(merged)
 
 
 def merge_primitive_lists(server_items, incoming_items):
@@ -1931,22 +1993,6 @@ def deleted_staff_map(*maps):
             key = str(staff_id or "").strip().lower()
             if key:
                 merged[key] = deleted_at or datetime.now().isoformat(timespec="seconds")
-    return merged
-
-
-def deleted_timetable_entry_ids(*maps):
-    merged = {}
-    for map_value in maps:
-        if isinstance(map_value, dict):
-            for entry_id, deleted_at in map_value.items():
-                key = str(entry_id or "").strip()
-                if key:
-                    merged[key] = deleted_at or datetime.now().isoformat(timespec="seconds")
-        elif isinstance(map_value, list):
-            for entry_id in map_value:
-                key = str(entry_id or "").strip()
-                if key and key not in merged:
-                    merged[key] = datetime.now().isoformat(timespec="seconds")
     return merged
 
 
@@ -2027,75 +2073,30 @@ def class_timetable_group_key(entry):
     return f"{class_section}|{day}" if class_section or day else ""
 
 
-def class_timetable_entry_slot_key(entry):
-    """Period + subject so parallel Hindi/Bengali in one slot both survive."""
-    if not isinstance(entry, dict):
-        return ""
-    period = str(int(numeric_value(entry.get("period")) or 0))
-    subject = str(entry.get("subject") or entry.get("entryType") or "").strip().lower()
-    return f"{period}|{subject}" if subject else period
-
-
-def dedupe_class_timetable_entries(entries):
-    by_slot = {}
-    for entry in entries or []:
-        if not isinstance(entry, dict):
-            continue
-        slot = class_timetable_entry_slot_key(entry)
-        if not slot:
-            continue
-        existing = by_slot.get(slot)
-        if existing is None or record_updated_time(entry) >= record_updated_time(existing):
-            by_slot[slot] = entry
-    return list(by_slot.values())
-
-
-def merge_class_timetable_entries(server_entries, incoming_entries, deleted_ids=None):
-    """Merge timetables by class+day with builder-style day replacement.
-
-    - Newer class+day snapshot replaces that day (so deletes/orphan periods stick).
-    - Within a day, slots are period+subject (Hindi + Bengali can share a period).
-    - deleted_ids tombstones always win.
-    """
-    deleted = {
-        str(entry_id).strip()
-        for entry_id in (deleted_ids or [])
-        if str(entry_id).strip()
-    }
+def merge_class_timetable_entries(server_entries, incoming_entries):
     groups = {}
     for source, entries in (("server", server_entries or []), ("incoming", incoming_entries or [])):
         if not isinstance(entries, list):
             continue
         for entry in entries:
-            if not isinstance(entry, dict):
-                continue
-            entry_id = str(entry.get("id") or "").strip()
-            if entry_id and entry_id in deleted:
-                continue
             key = class_timetable_group_key(entry)
             if not key:
                 continue
             groups.setdefault(key, {"server": [], "incoming": []})[source].append(entry)
     merged = []
     for group in groups.values():
-        server_group = dedupe_class_timetable_entries(group["server"])
-        incoming_group = dedupe_class_timetable_entries(group["incoming"])
-        if incoming_group and server_group:
-            server_max = max(record_updated_time(entry) for entry in server_group)
-            incoming_max = max(record_updated_time(entry) for entry in incoming_group)
-            chosen = incoming_group if incoming_max >= server_max else server_group
-        elif incoming_group:
-            chosen = incoming_group
+        server_time = max([record_updated_time(entry) for entry in group["server"]] or [0])
+        incoming_time = max([record_updated_time(entry) for entry in group["incoming"]] or [0])
+        if group["incoming"] and (not group["server"] or incoming_time >= server_time):
+            merged.extend(group["incoming"])
         else:
-            chosen = server_group
-        merged.extend(chosen)
+            merged.extend(group["server"])
     return sorted(
         merged,
         key=lambda entry: (
             str(entry.get("classSection") or ""),
             str(entry.get("day") or ""),
             numeric_value(entry.get("period")),
-            str(entry.get("subject") or ""),
         ),
     )
 
@@ -2148,6 +2149,34 @@ def transport_pickup_point_key(item):
     )
 
 
+def prefer_explicit_active_session(server_state, incoming_state, merged):
+    """Keep the academic session from the latest explicit dropdown change.
+
+    Ordinary saves, and browsers that do not send activeSessionTouchedAt, must
+    not write activeSession. That field used to flip back to 2027-28 whenever
+    another open screen saved fees or any other data.
+    """
+    if not isinstance(merged, dict):
+        return merged
+    server_state = server_state if isinstance(server_state, dict) else {}
+    incoming_state = incoming_state if isinstance(incoming_state, dict) else {}
+    server_session = str(server_state.get("activeSession") or "").strip()
+    incoming_session = str(incoming_state.get("activeSession") or "").strip()
+    server_touch = str(server_state.get("activeSessionTouchedAt") or "").strip()
+    incoming_touch = str(incoming_state.get("activeSessionTouchedAt") or "").strip()
+    if incoming_touch and incoming_touch >= server_touch and incoming_session:
+        merged["activeSession"] = incoming_session
+        merged["activeSessionTouchedAt"] = incoming_touch
+        return merged
+    if server_session:
+        merged["activeSession"] = server_session
+    if server_touch:
+        merged["activeSessionTouchedAt"] = server_touch
+    elif not incoming_touch:
+        merged.pop("activeSessionTouchedAt", None)
+    return merged
+
+
 def merge_state_without_losing_receipts(server_state, incoming_state):
     if not isinstance(server_state, dict):
         server_state = {}
@@ -2194,14 +2223,9 @@ def merge_state_without_losing_receipts(server_state, incoming_state):
         **(server_state.get("rolePermissionAudit") if isinstance(server_state.get("rolePermissionAudit"), dict) else {}),
         **(incoming_state.get("rolePermissionAudit") if isinstance(incoming_state.get("rolePermissionAudit"), dict) else {}),
     }
-    merged["deletedTimetableEntryIds"] = deleted_timetable_entry_ids(
-        server_state.get("deletedTimetableEntryIds"),
-        incoming_state.get("deletedTimetableEntryIds"),
-    )
     merged["classTimetableEntries"] = merge_class_timetable_entries(
         server_state.get("classTimetableEntries") or [],
         incoming_state.get("classTimetableEntries") or [],
-        deleted_ids=merged["deletedTimetableEntryIds"],
     )
     merged["classSubjectAssignments"], merged["classSubjectAssignmentsUpdatedAt"] = merge_class_subject_assignments(server_state, incoming_state)
     for key, updated_key in PRIMITIVE_SETUP_LIST_UPDATED_AT.items():
@@ -2280,6 +2304,10 @@ def merge_state_without_losing_receipts(server_state, incoming_state):
         if token:
             push_tokens[token] = {**push_tokens.get(token, {}), **item}
     merged["mobilePushTokens"] = list(push_tokens.values())[:5000]
+    homework_items, deleted_homework_ids = merge_homework_entries(server_state, incoming_state)
+    merged["homework"] = homework_items
+    merged["deletedHomeworkIds"] = deleted_homework_ids
+    prefer_explicit_active_session(server_state, incoming_state, merged)
     return merged
 
 
@@ -3266,7 +3294,7 @@ def hydrate_collected_payments_from_fee_tables(conn, state):
             """,
             (school_id_from_state(state),),
         ).fetchall()
-    except sqlite3.Error:
+    except db_error_types():
         return state
     if not receipt_rows:
         return state
@@ -3344,7 +3372,7 @@ def hydrate_student_user_accounts_from_user_table(conn):
             ORDER BY full_name COLLATE NOCASE, login_id COLLATE NOCASE
             """
         ).fetchall()
-    except sqlite3.Error:
+    except db_error_types():
         return []
     accounts = []
     for row in rows:
@@ -3373,7 +3401,7 @@ def hydrate_staff_user_accounts_from_user_table(conn):
             ORDER BY full_name COLLATE NOCASE, login_id COLLATE NOCASE
             """
         ).fetchall()
-    except sqlite3.Error:
+    except db_error_types():
         return []
     accounts = []
     for row in rows:
@@ -3403,7 +3431,7 @@ def hydrate_role_permissions_from_table(conn):
             ORDER BY role_name COLLATE NOCASE
             """
         ).fetchall()
-    except sqlite3.Error:
+    except db_error_types():
         return {}
     hydrated = {}
     for row in rows:
@@ -3569,12 +3597,12 @@ def staff_restore_candidate_from_backup_db(path):
     try:
         backup_conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
         backup_conn.row_factory = sqlite3.Row
-    except sqlite3.Error:
+    except db_error_types():
         return None
     with backup_conn:
         try:
             rows = backup_conn.execute("SELECT value FROM app_state WHERE key = ?", (STATE_KEY,)).fetchall()
-        except sqlite3.Error:
+        except db_error_types():
             rows = []
         for row in rows:
             try:
@@ -3583,7 +3611,7 @@ def staff_restore_candidate_from_backup_db(path):
                 continue
         try:
             rows = backup_conn.execute("SELECT value FROM state_backups ORDER BY id DESC LIMIT 100").fetchall()
-        except sqlite3.Error:
+        except db_error_types():
             rows = []
         for row in rows:
             try:
@@ -3609,7 +3637,7 @@ def staff_restore_candidate_from_backup_db(path):
                     "status": item.get("status") or row["status"] or "Active",
                 },
             )
-        except sqlite3.Error:
+        except db_error_types():
             staff = []
         if staff:
             candidates.append({"staffMembers": staff, "source": str(path), "count": len(staff)})
@@ -3727,6 +3755,11 @@ def verify_login(username, password):
 @serialized_state_io
 def write_state(value):
     value = ensure_state_school(value)
+    if isinstance(value, dict):
+        value["collectedPayments"] = collapse_collected_payment_keys(
+            value.get("collectedPayments") or {},
+            value.get("students") or [],
+        )
     raw = json.dumps(value, ensure_ascii=False, separators=(",", ":"))
     with connect() as conn:
         previous_row = conn.execute("SELECT value FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
@@ -3882,16 +3915,14 @@ def append_office_fee_payment(admission_no, payment, session=None, replace_recei
             raise ValueError("Student not found in ERP data")
         canonical_admission = str(student.get("admissionNo") or student.get("id") or admission_no).strip()
         deleted_receipts = deleted_payment_receipt_map(state.get("deletedPaymentReceipts") or {})
-        state["collectedPayments"] = state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {}
-        state["collectedPayments"].setdefault(session_name, {})
-        existing_key = next(
-            (
-                key
-                for key in state["collectedPayments"][session_name].keys()
-                if normalize_admission_no(key) == normalize_admission_no(canonical_admission)
-            ),
-            canonical_admission,
+        state["collectedPayments"] = collapse_collected_payment_keys(
+            state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {},
+            state.get("students") or [],
         )
+        state["collectedPayments"].setdefault(session_name, {})
+        if not isinstance(state["collectedPayments"][session_name].get(canonical_admission), list):
+            state["collectedPayments"][session_name][canonical_admission] = []
+        existing_key = canonical_admission
         payments = live_payment_list(
             state["collectedPayments"][session_name].get(existing_key, []),
             deleted_receipts,
@@ -3983,6 +4014,309 @@ def append_office_fee_payment(admission_no, payment, session=None, replace_recei
         "session": session_name,
         "admission_no": existing_key,
         "state": state,
+    }
+
+
+ACADEMIC_COMPLAINT_TOPICS = {
+    "Teaching",
+    "Homework",
+    "Classwork",
+    "Syllabus",
+    "Exam",
+    "Study Material",
+}
+
+
+def find_student_for_login(state, username):
+    wanted = str(username or "").strip().lower()
+    if not wanted:
+        return {}
+    direct = find_student_by_admission(state, wanted)
+    if direct:
+        return direct
+    for student in state.get("students") or []:
+        if isinstance(student, dict) and wanted in student_login_candidates(student):
+            return student
+    return {}
+
+
+def student_class_label(student):
+    klass = str(student.get("klass") or student.get("className") or student.get("class") or "").strip()
+    section = str(student.get("sectionName") or student.get("section") or "").strip()
+    return " ".join(part for part in (klass, section) if part) or "-"
+
+
+@serialized_state_io
+def append_student_academic_complaint(username, topic, note, teacher_id=""):
+    """Append one student complaint. Does not rewrite students or receipts."""
+    topic = str(topic or "").strip()
+    note = str(note or "").strip()
+    if topic not in ACADEMIC_COMPLAINT_TOPICS:
+        raise ValueError("Choose an education topic")
+    if not note:
+        raise ValueError("Write the concern first")
+    if len(note) > 2000:
+        raise ValueError("Concern is too long")
+    teacher_id = str(teacher_id or "").strip()[:80]
+    with connect() as conn:
+        row = conn.execute("SELECT value, updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+        state = ensure_state_school(json.loads(row["value"])) if row else ensure_state_school(fresh_state())
+        student = find_student_for_login(state, username)
+        status = str((student or {}).get("status") or "").strip().lower()
+        if not student or status in {"disabled", "inactive"}:
+            raise ValueError("Student not found")
+        admission = str(student.get("admissionNo") or student.get("id") or "").strip()
+        name = str(student.get("name") or student.get("studentName") or "Student").strip()
+        class_name = student_class_label(student)
+        try:
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        except Exception:
+            now = datetime.now()
+        complaint_id = f"complaintRecords-{int(now.timestamp() * 1000)}"
+        complaint = {
+            "id": complaint_id,
+            "createdAt": now.isoformat(timespec="seconds"),
+            "teacherId": teacher_id,
+            "studentId": admission,
+            "studentName": name,
+            "className": class_name,
+            "classSection": class_name,
+            "type": topic,
+            "note": note,
+            "date": now.strftime("%Y-%m-%d"),
+            "forType": "Student",
+            "personName": name,
+            "mobile": "",
+            "category": topic,
+            "priority": "Normal",
+            "details": note,
+            "receivedBy": "Student App",
+            "source": "Student App",
+            "scope": "education",
+            "status": "Open",
+        }
+        records = state.get("complaintRecords")
+        if not isinstance(records, list):
+            records = []
+        records = [item for item in records if str((item or {}).get("id") or "") != complaint_id]
+        records.insert(0, complaint)
+        state["complaintRecords"] = records
+        state = ensure_state_school(state)
+        raw = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT INTO app_state (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (STATE_KEY, raw),
+        )
+        upsert_json_row(
+            conn,
+            "complaints",
+            ["id"],
+            complaint,
+            {
+                "id": complaint_id,
+                "complaint_date": complaint["date"],
+                "for_type": complaint["forType"],
+                "person_name": complaint["personName"],
+                "category": complaint["category"],
+                "priority": complaint["priority"],
+                "status": complaint["status"],
+                "source": complaint["source"],
+                "raw_json": json.dumps(complaint, ensure_ascii=False),
+            },
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_events (actor, action, entity_type, entity_id, details)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                admission or "student",
+                "AcademicComplaint",
+                "complaint",
+                complaint_id,
+                f"append {topic}",
+            ),
+        )
+        state_row = conn.execute("SELECT updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+    return {
+        "ok": True,
+        "updated_at": state_row["updated_at"] if state_row else None,
+        "complaint": complaint,
+    }
+
+
+def deleted_homework_id_map(*states):
+    merged = {}
+    for state in states:
+        raw = state.get("deletedHomeworkIds") if isinstance(state, dict) else None
+        if not isinstance(raw, dict):
+            continue
+        for key, value in raw.items():
+            text = str(key or "").strip()
+            if text:
+                merged[text] = str(value or "")
+    return merged
+
+
+def merge_homework_entries(server_state, incoming_state):
+    """Keep a homework post that a stale full-state save does not yet have.
+
+    Incoming order stays, so an office edit or delete is not rearranged.
+    A post only the server has is placed first. A deleted id stays deleted.
+    """
+    deleted = deleted_homework_id_map(server_state, incoming_state)
+    incoming_items = (incoming_state or {}).get("homework") if isinstance(incoming_state, dict) else []
+    server_items = (server_state or {}).get("homework") if isinstance(server_state, dict) else []
+    if not isinstance(incoming_items, list):
+        incoming_items = []
+    if not isinstance(server_items, list):
+        server_items = []
+
+    def item_id(item):
+        return str((item or {}).get("id") or "").strip() if isinstance(item, dict) else ""
+
+    seen = set()
+    kept = []
+    for item in incoming_items:
+        if not isinstance(item, dict):
+            continue
+        ident = item_id(item)
+        if ident and ident in deleted:
+            continue
+        if ident and ident in seen:
+            continue
+        if ident:
+            seen.add(ident)
+        kept.append(item)
+    front = []
+    for item in server_items:
+        if not isinstance(item, dict):
+            continue
+        ident = item_id(item)
+        if not ident or ident in seen or ident in deleted:
+            continue
+        seen.add(ident)
+        front.append(item)
+    return front + kept, deleted
+
+
+def clean_mobile_homework_attachment(attachment):
+    if not attachment:
+        return None
+    if not isinstance(attachment, dict):
+        raise ValueError("Attachment could not be saved")
+    name = str(attachment.get("name") or "").strip()
+    url = str(attachment.get("url") or "")
+    lower_name = name.lower()
+    if not any(lower_name.endswith(ext) for ext in (".pdf", ".doc", ".docx")):
+        raise ValueError("Only PDF, DOC or DOCX attachment allowed")
+    try:
+        size = int(attachment.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if size < 0 or size > 10 * 1024 * 1024 or len(url) > 14 * 1024 * 1024:
+        raise ValueError("Attachment 10 MB er moddhe rakhun.")
+    if not url.startswith("data:"):
+        raise ValueError("Attachment could not be saved")
+    return {
+        "name": name[:180],
+        "type": str(attachment.get("type") or "application/octet-stream")[:120],
+        "size": size,
+        "url": url,
+        "createdAt": str(attachment.get("createdAt") or "")[:40],
+        "expiresAt": str(attachment.get("expiresAt") or "")[:40],
+        "source": "teacher-app",
+    }
+
+
+@serialized_state_io
+def append_mobile_homework(username, full_name, class_name, subject, text, due, attachment=None):
+    """Append one homework entry. Does not rewrite students, receipts, or session."""
+    class_name = str(class_name or "").strip()
+    subject = str(subject or "").strip()
+    text = str(text or "").strip()
+    due = str(due or "").strip()
+    if not class_name or not subject or not text or not due:
+        raise ValueError("Class, subject, homework and due date required")
+    if len(class_name) > 80 or len(subject) > 120 or len(text) > 4000:
+        raise ValueError("Homework is too long")
+    try:
+        parsed_due = datetime.strptime(due, "%Y-%m-%d")
+    except ValueError:
+        raise ValueError("Due date is required") from None
+    if parsed_due.strftime("%Y-%m-%d") != due:
+        raise ValueError("Due date is required")
+    clean_attachment = clean_mobile_homework_attachment(attachment)
+    with connect() as conn:
+        row = conn.execute("SELECT value, updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+        state = json.loads(row["value"]) if row else {}
+        if not isinstance(state, dict):
+            state = {}
+        try:
+            from zoneinfo import ZoneInfo
+            now = datetime.now(ZoneInfo("Asia/Kolkata"))
+        except Exception:
+            now = datetime.now()
+        homework_id = f"homework-{int(now.timestamp() * 1000)}"
+        school_id = str(state.get("school_id") or state.get("schoolId") or DEFAULT_SCHOOL_ID)
+        entry = {
+            "id": homework_id,
+            "createdAt": now.isoformat(timespec="seconds"),
+            "teacherId": str(username or "").strip(),
+            "teacherName": str(full_name or username or "Teacher").strip() or "Teacher",
+            "className": class_name,
+            "subject": subject,
+            "text": text,
+            "due": due,
+            "source": "Teacher App",
+            "status": "Published",
+            "school_id": school_id,
+            "schoolId": school_id,
+        }
+        if clean_attachment:
+            entry["attachment"] = clean_attachment
+        records = state.get("homework")
+        if not isinstance(records, list):
+            records = []
+        records = [item for item in records if str((item or {}).get("id") or "") != homework_id]
+        records.insert(0, entry)
+        state["homework"] = records
+        raw = json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+        conn.execute(
+            """
+            INSERT INTO app_state (key, value, updated_at)
+            VALUES (?, ?, CURRENT_TIMESTAMP)
+            ON CONFLICT(key) DO UPDATE SET
+                value = excluded.value,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (STATE_KEY, raw),
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_events (actor, action, entity_type, entity_id, details)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (
+                str(username or "teacher"),
+                "HomeworkSend",
+                "homework",
+                homework_id,
+                f"append {class_name} {subject}"[:180],
+            ),
+        )
+        state_row = conn.execute("SELECT updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+    return {
+        "ok": True,
+        "updated_at": state_row["updated_at"] if state_row else None,
+        "homework": entry,
     }
 
 
@@ -4320,7 +4654,7 @@ def summary():
         state = conn.execute("SELECT length(value) size, updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
     return {
         "ok": True,
-        "database": str(DB_PATH),
+        "database": database_label(),
         "tenant": {
             "mode": "single-school-ready",
             "default_school_id": DEFAULT_SCHOOL_ID,
@@ -4345,10 +4679,7 @@ def summary():
         "state_size": state["size"] if state else 0,
         "updated_at": state["updated_at"] if state else None,
         "fee_append_api": FEE_APPEND_API_ENABLED,
-        "write_disabled": WRITE_DISABLED,
-        "maintenance": WRITE_DISABLED,
-        "canonical_host": CANONICAL_LIVE_HOST,
-        "message": WRITE_DISABLED_MESSAGE if WRITE_DISABLED else None,
+        "db_engine": "postgres" if using_postgres() else "sqlite",
     }
 
 
@@ -4464,7 +4795,7 @@ def readiness_report():
         "ready": not blockers,
         "blockers": blockers,
         "warnings": warnings,
-        "database": str(DB_PATH),
+        "database": database_label(),
         "schema_version": str(DB_SCHEMA_VERSION),
         "tenant": {
             "mode": "single-school-ready",
@@ -4616,6 +4947,9 @@ def state_backup_payload(state, reason):
 
 
 def write_sqlite_db_snapshot(target):
+    if using_postgres():
+        # Postgres backups are handled by pg_dump / volume snapshots on the host.
+        return False
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.with_suffix(target.suffix + ".tmp")
     try:
@@ -4631,6 +4965,7 @@ def write_sqlite_db_snapshot(target):
         dest.close()
         source.close()
     tmp_path.replace(target)
+    return True
 
 
 def file_is_recent(path, minutes):
@@ -5156,22 +5491,7 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
         self.send_response(204)
         self.end_headers()
 
-    def write_frozen_response(self):
-        self.json_response(
-            {
-                "ok": False,
-                "error": "write_disabled",
-                "maintenance": True,
-                "message": WRITE_DISABLED_MESSAGE,
-                "canonical_host": CANONICAL_LIVE_HOST,
-            },
-            status=503,
-        )
-        return False
-
     def authorized(self, write=False):
-        if write and WRITE_DISABLED:
-            return self.write_frozen_response()
         origin = self.headers.get("Origin", "")
         if write and origin and not origin_allowed(origin):
             self.json_response({"ok": False, "error": "Origin not allowed"}, status=403)
@@ -5355,14 +5675,6 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path == "/api/login":
             return self.login_request()
-        if path == "/api/logout":
-            if not self.authorized():
-                return
-            token = self.headers.get("Authorization", "").replace("Bearer ", "", 1).strip()
-            remove_session_token(token)
-            return self.json_response({"ok": True})
-        if WRITE_DISABLED:
-            return self.write_frozen_response()
         if path == "/api/payments/icici/callback":
             return self.icici_payment_callback_request()
         if path == "/api/staff-biometric/punches":
@@ -5377,6 +5689,10 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
             return self.json_response({"ok": True, **clear_state_backups()})
         if path == "/api/reset-data":
             return self.json_response(reset_live_data())
+        if path == "/api/logout":
+            token = self.headers.get("Authorization", "").replace("Bearer ", "", 1).strip()
+            remove_session_token(token)
+            return self.json_response({"ok": True})
         if path == "/api/schools":
             return self.school_upsert_request()
         if path == "/api/whatsapp/send":
@@ -5385,6 +5701,10 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
             return self.mobile_push_token_request()
         if path == "/api/mobile/fee-payment":
             return self.mobile_fee_payment_request()
+        if path == "/api/mobile/academic-complaint":
+            return self.academic_complaint_request()
+        if path == "/api/mobile/homework":
+            return self.mobile_homework_request()
         if path == "/api/fees/collect":
             return self.office_fee_collect_request()
         if path == "/api/notifications/notice":
@@ -5408,8 +5728,6 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
         self.save_state_request()
 
     def do_PUT(self):
-        if WRITE_DISABLED:
-            return self.write_frozen_response()
         if not self.authorized(write=True):
             return
         self.save_state_request()
@@ -5430,7 +5748,7 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
                 raise ValueError("state must be an object")
             base_updated_at = payload.get("base_updated_at") or payload.get("baseUpdatedAt")
             current_record = read_state_record()
-            if current_record and current_record.get("updated_at") and base_updated_at != current_record.get("updated_at"):
+            if current_record and current_record.get("updated_at") and not _anps_same_updated_at(base_updated_at, current_record.get("updated_at")):
                 state = merge_state_without_losing_receipts(current_record.get("state") or {}, state)
                 return self.json_response({
                     "ok": False,
@@ -5486,6 +5804,64 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
             })
         except Exception as exc:
             self.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    def academic_complaint_request(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > 20000:
+            self.send_error(413, "Request body too large")
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            token = self.headers.get("Authorization", "").replace("Bearer ", "", 1).strip()
+            user = get_session_user(token) or {}
+            if str(user.get("role_name") or "").strip().lower() != "student":
+                raise ValueError("Student login required")
+            result = append_student_academic_complaint(
+                user.get("username") or "",
+                payload.get("type") or payload.get("category") or "",
+                payload.get("note") or payload.get("details") or "",
+                payload.get("teacherId") or "",
+            )
+            self.json_response(result)
+        except Exception as exc:
+            self.json_response({"ok": False, "error": str(exc)}, status=400)
+
+    def mobile_homework_request(self):
+        length = int(self.headers.get("Content-Length") or "0")
+        if length > MAX_BODY:
+            self.send_error(413, "Request body too large")
+            return
+        try:
+            payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                raise ValueError("Homework is required")
+            token = self.headers.get("Authorization", "").replace("Bearer ", "", 1).strip()
+            user = get_session_user(token) or {}
+            role = str(user.get("role_name") or "").strip().lower()
+            if not user.get("username") or not role or role == "student":
+                raise ValueError("Teacher login required")
+            result = append_mobile_homework(
+                user.get("username") or "",
+                user.get("full_name") or "",
+                payload.get("className") or "",
+                payload.get("subject") or "",
+                payload.get("text") or payload.get("homework") or "",
+                payload.get("due") or "",
+                payload.get("attachment"),
+            )
+            homework = result.get("homework") or {}
+            self.json_response(result)
+        except Exception as exc:
+            self.json_response({"ok": False, "error": str(exc)}, status=400)
+            return
+        try:
+            threading.Thread(
+                target=send_homework_push,
+                args=({"homework": homework},),
+                daemon=True,
+            ).start()
+        except Exception:
+            pass
 
     def mobile_fee_payment_request(self):
         length = int(self.headers.get("Content-Length") or "0")
@@ -5786,9 +6162,11 @@ def main():
         ).start()
     server = BoundedThreadingHTTPServer((HOST, PORT), SchoolERPHandler)
     print(f"School ERP backend running at http://{HOST}:{PORT}/")
-    print(f"SQLite database: {DB_PATH}")
+    print(f"Database: {database_label()} (engine={'postgres' if using_postgres() else 'sqlite'})")
     server.serve_forever()
 
 
+import anps_save_guard
+anps_save_guard.install(globals())
 if __name__ == "__main__":
     main()

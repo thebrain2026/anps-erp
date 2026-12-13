@@ -14,7 +14,7 @@
       location.replace("http://127.0.0.1:4174/anps-erp.html#dashboard");
     }
   </script>
-  <link rel="stylesheet" href="./new-school-os.css?v=20260926-timetable-day-replace" />
+  <link rel="stylesheet" href="./new-school-os.css?v=20261211-student-info-totals" />
 </head>
 <body>
   <div class="shell">
@@ -47,6 +47,7 @@
           <div class="nav-sub">
             <button data-view="students" type="button">Student Details</button>
             <button data-view="studentAdmission" type="button">Student Admission</button>
+            <button data-view="promoteStudents" type="button">Promote Students</button>
             <button data-view="disableStudent" type="button">Disable Student</button>
             <button data-view="bulkDeleteStudent" type="button">Bulk Delete</button>
             <button data-view="studentAbsence" type="button">Student Absence</button>
@@ -61,6 +62,10 @@
             <button data-view="cashBook" type="button">Cash Book</button>
             <button data-view="bankReconciliation" type="button">Bank Reconciliation</button>
             <button data-view="dueFeesSearch" type="button">Search Due Fees</button>
+            <button data-view="dayBoarders" type="button">Deboarders</button>
+            <button data-view="roboticsStudents" type="button">Robotics</button>
+            <button data-view="tuitionFeeStudents" type="button">Tuition Fees</button>
+            <button data-view="transportFeeStudents" type="button">Transport Fees</button>
             <button data-view="upiPaymentVerification" type="button">UPI Verification</button>
             <button data-view="feeMaster" type="button">Fee Master</button>
             <button data-view="feeGroup" type="button">Fee Group</button>
@@ -228,7 +233,7 @@
           <article class="kpi-card due-students-kpi-card">
             <span>Due Students</span>
             <strong id="dashboardDueStudentsCount">0</strong>
-            <small><span id="dashboardDueStudentsMonth">Current month</span> | <span id="dashboardDueStudentsAmount">Due amount Rs. 0</span></small>
+            <small><span id="dashboardDueStudentsMonth">No dues</span> | <span id="dashboardDueStudentsAmount">Due amount Rs. 0</span></small>
           </article>
         </div>
 
@@ -367,6 +372,7 @@
             <div>
               <p class="eyebrow">Student registry</p>
               <h2>Student Details</h2>
+              <p class="eyebrow" id="studentSessionRosterNote">Session roster</p>
             </div>
             <div class="student-header-actions">
               <button class="icon-action excel-action" id="exportStudentsExcel" type="button" title="Export Excel" aria-label="Export student details to Excel">
@@ -388,9 +394,50 @@
           <div class="table-wrap">
             <table>
               <thead>
-                <tr><th>Admission No.</th><th>Student Name</th><th>Class</th><th>Section</th><th>Guardian</th><th>Mobile</th><th>Action</th></tr>
+                <tr><th>Admission No.</th><th>Student Name</th><th>Class</th><th>Section</th><th>Origin</th><th>Guardian</th><th>Mobile</th><th>Action</th></tr>
               </thead>
               <tbody id="studentTable"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="promoteStudents">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Student information</p>
+              <h2>Promote Students</h2>
+              <p class="eyebrow" id="promoteStudentsNote">Students stay in their current session until you promote them.</p>
+            </div>
+            <button class="primary-action" id="promoteSelectedStudents" type="button">Promote Selected</button>
+          </div>
+          <div class="student-filter-bar promote-filter-bar">
+            <label>From session
+              <select id="promoteFromSession"></select>
+            </label>
+            <label>To session
+              <select id="promoteToSession"></select>
+            </label>
+            <label>Class
+              <select id="promoteClassFilter">
+                <option value="">All Classes</option>
+              </select>
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th><input id="promoteSelectAll" type="checkbox" aria-label="Select all students" /></th>
+                  <th>Admission No.</th>
+                  <th>Student Name</th>
+                  <th>Current Class</th>
+                  <th>Next Class</th>
+                  <th>Origin</th>
+                </tr>
+              </thead>
+              <tbody id="promoteStudentRows"></tbody>
             </table>
           </div>
         </div>
@@ -932,6 +979,160 @@
               </tbody>
             </table>
           </div>
+        </div>
+      </section>
+
+      <section class="view" id="dayBoarders">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Fees collection</p>
+              <h2>Deboarders</h2>
+              <small>Students who have taken day boarding in this session.</small>
+            </div>
+          </div>
+          <div class="fee-filter-bar">
+            <label>Search
+              <input id="dayBoarderSearch" type="search" placeholder="Name or admission no." />
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Admission No.</th>
+                  <th>Student</th>
+                  <th>Class</th>
+                  <th>Section</th>
+                  <th>Day Boarding Fee</th>
+                  <th>Day Boarding Transport</th>
+                  <th>Months</th>
+                  <th>Session Total</th>
+                  <th>Paid</th>
+                  <th>Due</th>
+                </tr>
+              </thead>
+              <tbody id="dayBoarderRows">
+                <tr><td colspan="10">No day boarding students in this session.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="transport-fee-summary" id="dayBoarderSummary">Day boarders: 0</p>
+        </div>
+      </section>
+
+      <section class="view" id="roboticsStudents">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Fees collection</p>
+              <h2>Robotics</h2>
+              <small>Students who have taken robotics in this session.</small>
+            </div>
+          </div>
+          <div class="fee-filter-bar">
+            <label>Search
+              <input id="roboticsStudentSearch" type="search" placeholder="Name or admission no." />
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Admission No.</th>
+                  <th>Student</th>
+                  <th>Class</th>
+                  <th>Section</th>
+                  <th>Robotics Fee</th>
+                  <th>Months</th>
+                  <th>Session Total</th>
+                  <th>Paid</th>
+                  <th>Due</th>
+                </tr>
+              </thead>
+              <tbody id="roboticsStudentRows">
+                <tr><td colspan="9">No robotics students in this session.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="transport-fee-summary" id="roboticsStudentSummary">Robotics students: 0</p>
+        </div>
+      </section>
+
+      <section class="view" id="tuitionFeeStudents">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Fees collection</p>
+              <h2>Tuition Fees</h2>
+              <small>Students with a tuition fee in this session.</small>
+            </div>
+          </div>
+          <div class="fee-filter-bar">
+            <label>Search
+              <input id="tuitionFeeStudentSearch" type="search" placeholder="Name or admission no." />
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Admission No.</th>
+                  <th>Student</th>
+                  <th>Class</th>
+                  <th>Section</th>
+                  <th>Tuition Fee</th>
+                  <th>Months</th>
+                  <th>Session Total</th>
+                  <th>Paid</th>
+                  <th>Due</th>
+                </tr>
+              </thead>
+              <tbody id="tuitionFeeStudentRows">
+                <tr><td colspan="9">No tuition fee students in this session.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="transport-fee-summary" id="tuitionFeeStudentSummary">Tuition students: 0</p>
+        </div>
+      </section>
+
+      <section class="view" id="transportFeeStudents">
+        <div class="panel">
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Fees collection</p>
+              <h2>Transport Fees</h2>
+              <small>Students who have taken transport in this session.</small>
+            </div>
+          </div>
+          <div class="fee-filter-bar">
+            <label>Search
+              <input id="transportFeeStudentSearch" type="search" placeholder="Name or admission no." />
+            </label>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Admission No.</th>
+                  <th>Student</th>
+                  <th>Class</th>
+                  <th>Section</th>
+                  <th>Transport Fee</th>
+                  <th>Extra</th>
+                  <th>Months</th>
+                  <th>Session Total</th>
+                  <th>Paid</th>
+                  <th>Due</th>
+                </tr>
+              </thead>
+              <tbody id="transportFeeStudentRows">
+                <tr><td colspan="10">No transport students in this session.</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="transport-fee-summary" id="transportFeeStudentSummary">Transport students: 0</p>
         </div>
       </section>
 
@@ -1572,12 +1773,19 @@
 
       <section class="view" id="disabledStaff">
         <div class="panel">
-          <div class="panel-head"><div><p class="eyebrow">Human resources</p><h2>Disabled Staff</h2></div><button class="ghost-action" type="button">Restore Selected</button></div>
+          <div class="panel-head">
+            <div>
+              <p class="eyebrow">Human resources</p>
+              <h2>Disabled Staff</h2>
+              <small>Enable a staff member here to send them back to Staff Details.</small>
+            </div>
+            <small id="disabledStaffSummary">0 disabled staff</small>
+          </div>
           <div class="table-wrap">
             <table>
-              <thead><tr><th>Staff</th><th>Department</th><th>Disabled On</th><th>Reason</th><th>Status</th></tr></thead>
-              <tbody>
-                <tr><td colspan="5">No disabled staff records entered yet.</td></tr>
+              <thead><tr><th>Staff ID</th><th>Name</th><th>Role</th><th>Designation</th><th>Department</th><th>Phone</th><th>Disabled On</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody id="disabledStaffRows">
+                <tr><td colspan="9">No disabled staff yet.</td></tr>
               </tbody>
             </table>
           </div>
@@ -1911,6 +2119,7 @@
                 <tbody id="classSectionReportRows">
                   <tr><td colspan="4">No class and section report available yet.</td></tr>
                 </tbody>
+                <tfoot id="classSectionReportTotals"></tfoot>
               </table>
             </div>
           </div>
@@ -1920,6 +2129,7 @@
               <tbody id="studentGenderRatioRows">
                 <tr><td colspan="5">No gender ratio report available yet.</td></tr>
               </tbody>
+              <tfoot id="studentGenderRatioTotals"></tfoot>
             </table>
           </div>
           <div class="report-table-panel table-wrap student-teacher-ratio-report-table" id="studentTeacherRatioReportPanel" hidden>
@@ -1928,6 +2138,7 @@
               <tbody id="studentTeacherRatioRows">
                 <tr><td colspan="4">No student teacher ratio report available yet.</td></tr>
               </tbody>
+              <tfoot id="studentTeacherRatioTotals"></tfoot>
             </table>
           </div>
         </div>
@@ -3985,6 +4196,11 @@
           <label class="combined-remarks-field">Remarks
             <input name="remarks" type="text" placeholder="Optional note" />
           </label>
+          <label class="combined-remarks-field" id="transportExtraChargeField" hidden>
+            Extra transport (this month only)
+            <input name="transportExtraAmount" type="number" min="0" step="1" placeholder="0" />
+            <small>Standing transport fee stays the same. Extra is received as Transport Fees, not Fine or Advance.</small>
+          </label>
         </div>
         <div class="combined-fee-panel">
           <div class="combined-fee-head">
@@ -4035,6 +4251,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./new-school-os.js?v=20260926-timetable-day-replace"></script>
+  <script src="./new-school-os.js?v=20261213-homework-send"></script>
 </body>
 </html>
