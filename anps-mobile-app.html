@@ -4927,6 +4927,8 @@
       const source = normalizeText(item.source).toLowerCase();
       if (!source.includes("teacher")) return false;
       const status = normalizeText(item.status || item.reviewStatus).toLowerCase();
+      if (["cancelled", "rejected"].includes(status)) return false;
+      if (source === "teacher" && normalizeText(item.studentId || item.studentAdmissionNo)) return true;
       return ["review", "accepted", "approved", "in progress", "resolved", "closed"].includes(status);
     }
 
@@ -5527,7 +5529,7 @@
       $("#complaintList").innerHTML = studentComplaintCards(ws.complaints);
       $("#teacherComplaintTotal").textContent = `${ws.teacherComplaints.length} records`;
       $("#teacherComplaintList").innerHTML = ws.teacherComplaints.length
-        ? ws.teacherComplaints.map(item => card({ title: `${item.type} | ${item.status || "Review"}`, meta: `${item.date} | Reviewed teacher complaint`, body: `${item.note || item.details || "-"}${complaintBengaliBlock(item)}${complaintStudentStatusBar(item)}`, badge: "Teacher", status: complaintStatusTone(item.status) })).join("")
+        ? ws.teacherComplaints.map(item => card({ title: `${item.type || item.category || "Complaint"} | ${item.status || "Open"}`, meta: `${item.date || "-"} | ${item.teacherName || item.receivedBy || "Teacher"}`, body: `${item.note || item.details || "-"}${complaintBengaliBlock(item)}${complaintStudentStatusBar(item)}`, badge: "Teacher", status: complaintStatusTone(item.status) })).join("")
         : card({ title: "No Teacher Complaint", meta: "Nothing raised by teachers.", body: "Homework, classwork or behaviour complaints raised by teachers will appear here.", badge: "Clear" });
       const tomorrow = new Date(Date.now() + 86400000).toISOString().slice(0, 10);
       $("#leaveTitle").textContent = "School Absence Intimation";

@@ -16646,6 +16646,27 @@ function getComplaintSectionsForClass(className = "") {
   return [...sections].sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
 }
 
+function getStudentsForComplaintClass(className = "", sectionName = "") {
+  const classKey = complaintClassKey(className);
+  const sectionKey = complaintClassKey(sectionName);
+  if (!classKey) return [];
+  return getActiveStudents()
+    .filter(student => {
+      const parsed = splitStudentClassSection(student.klass || [student.className || student.class, student.section || student.sectionName].filter(Boolean).join(" "));
+      const studentClass = parsed.klass || student.className || student.class || "";
+      const studentSection = parsed.section || student.section || student.sectionName || "";
+      if (complaintClassKey(studentClass) !== classKey) return false;
+      if (sectionKey && complaintClassKey(studentSection) !== sectionKey) return false;
+      return Boolean(student.admissionNo && student.name);
+    })
+    .sort((a, b) => String(a.name || "").localeCompare(String(b.name || ""), undefined, {numeric: true, sensitivity: "base"}));
+}
+
+function getComplaintFilerName() {
+  const user = getLoggedInBackendUser() || {};
+  return String(user.full_name || user.fullName || user.name || user.staffName || "").trim();
+}
+
 function getTeachersForComplaintClass(className = "", sectionName = "") {
   const classKey = complaintClassKey(className);
   const sectionKey = complaintClassKey(sectionName);
@@ -16673,6 +16694,7 @@ function getTeachersForComplaintClass(className = "", sectionName = "") {
     if (!sectionMatches(getClassTeacherSection(staff))) return;
     addTeacher(staff.name);
   });
+  addTeacher(getComplaintFilerName());
   return [...names.values()].sort((a, b) => a.localeCompare(b, undefined, {numeric: true, sensitivity: "base"}));
 }
 
@@ -16680,11 +16702,17 @@ function renderTeacherComplaintOptions() {
   if (!teacherComplaintForm) return;
   const classSelect = teacherComplaintForm.elements.className;
   const sectionSelect = teacherComplaintForm.elements.sectionName;
+  const studentSelect = teacherComplaintForm.elements.studentId;
   const teacherSelect = teacherComplaintForm.elements.personName;
-  if (!classSelect || !sectionSelect || !teacherSelect) return;
+  const studentLabel = teacherComplaintForm.querySelector("[data-complaint-student]");
+  if (!classSelect || !sectionSelect || !teacherSelect || !studentSelect) return;
+  const forStudent = String(teacherComplaintForm.elements.forType?.value || "Student") === "Student";
+  if (studentLabel) studentLabel.hidden = !forStudent;
+  studentSelect.required = forStudent;
   const classes = getAdmissionClassOptions();
   const currentClass = classSelect.value || "";
   const currentSection = sectionSelect.value || "";
+  const currentStudent = forStudent ? (studentSelect.value || "") : "";
   const currentTeacher = teacherSelect.value || "";
   classSelect.innerHTML = `<option value="">Select Class</option>${classes.map(className => `<option value="${escapeHtml(className)}">${escapeHtml(className)}</option>`).join("")}`;
   if (currentClass && classes.includes(currentClass)) classSelect.value = currentClass;
@@ -16694,6 +16722,13 @@ function renderTeacherComplaintOptions() {
   sectionSelect.innerHTML = `<option value="">${className ? "Select Section" : "Select class first"}</option>${sections.map(section => `<option value="${escapeHtml(section)}">${escapeHtml(section)}</option>`).join("")}`;
   if (currentSection && sections.includes(currentSection)) sectionSelect.value = currentSection;
   const sectionName = sectionSelect.value || "";
+  const students = forStudent ? getStudentsForComplaintClass(className, sectionName) : [];
+  const studentPlaceholder = !forStudent
+    ? "Select Student"
+    : (!className ? "Select class first" : (students.length ? "Select Student" : "No student in this class"));
+  studentSelect.innerHTML = `<option value="">${escapeHtml(studentPlaceholder)}</option>${students.map(student => `<option value="${escapeHtml(student.admissionNo)}">${escapeHtml(student.name)} | ${escapeHtml(student.admissionNo)}</option>`).join("")}`;
+  if (currentStudent && students.some(student => student.admissionNo === currentStudent)) studentSelect.value = currentStudent;
+  else studentSelect.value = "";
   const teachers = getTeachersForComplaintClass(className, sectionName);
   const teacherPlaceholder = !className
     ? "Select class first"
@@ -16707,6 +16742,7 @@ function renderTeacherComplaintOptions() {
 
 teacherComplaintForm?.elements.className?.addEventListener("change", renderTeacherComplaintOptions);
 teacherComplaintForm?.elements.sectionName?.addEventListener("change", renderTeacherComplaintOptions);
+teacherComplaintForm?.elements.forType?.addEventListener("change", renderTeacherComplaintOptions);
 
 teacherComplaintForm?.addEventListener("submit", event => {
   event.preventDefault();
@@ -16714,32 +16750,48 @@ teacherComplaintForm?.addEventListener("submit", event => {
   const activeStaff = getActiveTeacherStaff();
   const className = String(data.get("className") || "").trim();
   const sectionName = String(data.get("sectionName") || "").trim();
+  const forType = String(data.get("forType") || "Student").trim();
+  const teacherName = String(data.get("personName") || "").trim();
+  const category = String(data.get("category") || "Academic").trim();
+  const details = String(data.get("details") || "").trim();
+  const admissionNo = forType === "Student" ? String(data.get("studentId") || "").trim() : "";
+  const student = admissionNo
+    ? getStudentsForComplaintClass(className, sectionName).find(item => String(item.admissionNo) === admissionNo) || null
+    : null;
+  if (!className || !teacherName || !details || (forType === "Student" && !student)) {
+    showToast(forType === "Student"
+      ? "Class, student, teacher name and complaint details required."
+      : "Class, teacher name and complaint details required.");
+    return;
+  }
   const complaint = {
     id: `complaint-${Date.now()}`,
     date: formatDateDDMMYYYY(data.get("date") || new Date()),
-    forType: String(data.get("forType") || "Student").trim(),
-    personName: String(data.get("personName") || "").trim(),
+    forType,
+    personName: student?.name || teacherName,
+    studentId: student?.admissionNo || "",
+    studentAdmissionNo: student?.admissionNo || "",
+    studentName: student?.name || "",
+    teacherName,
     mobile: "",
     className,
     sectionName,
     classSection: [className, sectionName].filter(Boolean).join(" "),
-    category: String(data.get("category") || "Academic").trim(),
+    category,
+    type: category,
     priority: String(data.get("priority") || "Normal").trim(),
     status: "Open",
-    receivedBy: activeStaff?.name || "Teacher",
-    details: String(data.get("details") || "").trim(),
+    receivedBy: teacherName || activeStaff?.name || "Teacher",
+    details,
+    note: details,
     source: "Teacher"
   };
-  if (!className || !complaint.personName || !complaint.details) {
-    showToast("Class, teacher name and complaint details required.");
-    return;
-  }
   complaintRecords.unshift(complaint);
   teacherComplaintForm.reset();
   renderTeacherComplaintOptions();
   saveAppState();
   renderComplaintsDesk();
-  showToast("Teacher complaint sent to complaint desk.");
+  showToast(student ? "Complaint sent to the student's app." : "Teacher complaint sent to complaint desk.");
 });
 
 syllabusForm?.addEventListener("submit", event => {

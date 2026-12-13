@@ -14,7 +14,7 @@
       location.replace("http://127.0.0.1:4174/anps-erp.html#dashboard");
     }
   </script>
-  <link rel="stylesheet" href="./new-school-os.css?v=20261213-teacher-complaint-class" />
+  <link rel="stylesheet" href="./new-school-os.css?v=20261213-teacher-complaint-student" />
 </head>
 <body>
   <div class="shell">
@@ -2732,13 +2732,14 @@
               <div>
                 <p class="eyebrow">Academic</p>
                 <h2>Teacher Complaint</h2>
-                <small>Teacher complaints entered here will automatically move to the complaint desk.</small>
+                <small>File a complaint against a student. It is saved in Complaint Book and appears on that student's app under Teacher Complaint.</small>
               </div>
             </div>
             <form id="teacherComplaintForm" class="front-office-form">
               <label>Date <input name="date" type="date" required /></label>
               <label>Class <select name="className" required><option value="">Select Class</option></select></label>
               <label>Section <select name="sectionName"><option value="">Select Section</option></select></label>
+              <label data-complaint-student>Student Name <select name="studentId" required><option value="">Select class first</option></select></label>
               <label>Teacher Name <select name="personName" required><option value="">Select class first</option></select></label>
               <label>Complaint For <select name="forType"><option>Student</option><option>Teacher</option><option>General</option></select></label>
               <label>Category <select name="category"><option>Academic</option><option>Discipline</option><option>Student Behaviour</option><option>Parent Concern</option><option>Staff</option><option>Other</option></select></label>
@@ -4252,6 +4253,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./new-school-os.js?v=20261213-teacher-complaint-class"></script>
+  <script src="./new-school-os.js?v=20261213-teacher-complaint-student"></script>
 </body>
 </html>
