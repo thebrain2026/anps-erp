@@ -14,7 +14,7 @@
       location.replace("http://127.0.0.1:4174/anps-erp.html#dashboard");
     }
   </script>
-  <link rel="stylesheet" href="./new-school-os.css?v=20261211-student-info-totals" />
+  <link rel="stylesheet" href="./new-school-os.css?v=20261213-teacher-complaint-class" />
 </head>
 <body>
   <div class="shell">
@@ -2737,9 +2737,10 @@
             </div>
             <form id="teacherComplaintForm" class="front-office-form">
               <label>Date <input name="date" type="date" required /></label>
-              <label>Teacher Name <input name="personName" placeholder="Teacher name" required /></label>
+              <label>Class <select name="className" required><option value="">Select Class</option></select></label>
+              <label>Section <select name="sectionName"><option value="">Select Section</option></select></label>
+              <label>Teacher Name <select name="personName" required><option value="">Select class first</option></select></label>
               <label>Complaint For <select name="forType"><option>Student</option><option>Teacher</option><option>General</option></select></label>
-              <label>Class / Section <input name="classSection" placeholder="Class - Section" /></label>
               <label>Category <select name="category"><option>Academic</option><option>Discipline</option><option>Student Behaviour</option><option>Parent Concern</option><option>Staff</option><option>Other</option></select></label>
               <label>Priority <select name="priority"><option>Normal</option><option>High</option><option>Urgent</option></select></label>
               <label class="front-office-full">Complaint Details <textarea name="details" rows="3" placeholder="Teacher complaint details" required></textarea></label>
@@ -4251,6 +4252,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./new-school-os.js?v=20261211-one-admission-key"></script>
+  <script src="./new-school-os.js?v=20261213-teacher-complaint-class"></script>
 </body>
 </html>

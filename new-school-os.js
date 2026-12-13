@@ -2561,6 +2561,7 @@ function renderActiveView(viewName = document.querySelector(".view.active")?.id 
   if (viewName === "teacherTimetable") renderTeacherTimetable();
   if (viewName === "classTeacherAssignment") renderClassTeacherAssignment();
   if (viewName === "syllabus") renderSyllabusModule();
+  if (viewName === "teacherComplaint") renderTeacherComplaintOptions();
   if (viewName === "marksheet") renderMarksheetModule();
   if (viewName === "externalExamFees") renderExternalExamFees();
   if (viewName === "academicProfile") renderAcademicProfileModule();
@@ -2637,13 +2638,7 @@ function setView(viewName, options = {}) {
   if (viewName === "syllabus") {
     renderSyllabusModule();
   }
-  if (viewName === "teacherComplaint") {
-    if (teacherComplaintForm && !teacherComplaintForm.elements.date.value) {
-      teacherComplaintForm.elements.date.value = toDateInputValue(new Date());
-      const activeStaff = getActiveTeacherStaff();
-      if (activeStaff?.name) teacherComplaintForm.elements.personName.value = activeStaff.name;
-    }
-  }
+  if (viewName === "teacherComplaint") renderTeacherComplaintOptions();
   if (viewName === "holidayReport") {
     renderHolidayReport();
   }
@@ -16620,17 +16615,114 @@ complaintRegisterForm?.addEventListener("submit", event => {
   showToast("Complaint registered.");
 });
 
+function complaintClassKey(value = "") {
+  return String(value || "").trim().toLowerCase();
+}
+
+function complaintTeacherName(raw = "") {
+  return String(raw || "").replace(/\s*\([^)]*\)\s*$/, "").trim();
+}
+
+function getComplaintSectionsForClass(className = "") {
+  const classKey = complaintClassKey(className);
+  if (!classKey) return [];
+  const sections = new Set();
+  getActiveStudents().forEach(student => {
+    const parsed = splitStudentClassSection(student.klass || student.className || "");
+    if (complaintClassKey(parsed.klass) === classKey && parsed.section) sections.add(parsed.section);
+  });
+  classTimetableEntries.forEach(entry => {
+    const parsed = splitStudentClassSection(entry.classSection || "");
+    const entryClass = entry.className || parsed.klass;
+    const entrySection = entry.sectionName || parsed.section;
+    if (complaintClassKey(entryClass) === classKey && entrySection) sections.add(String(entrySection).trim());
+  });
+  staffMembers.forEach(staff => {
+    if (["disabled", "inactive"].includes(String(staff.status || "").trim().toLowerCase())) return;
+    if (complaintClassKey(getClassTeacherClass(staff)) !== classKey) return;
+    const section = getClassTeacherSection(staff);
+    if (section) sections.add(section);
+  });
+  return [...sections].sort((a, b) => a.localeCompare(b, undefined, {numeric: true}));
+}
+
+function getTeachersForComplaintClass(className = "", sectionName = "") {
+  const classKey = complaintClassKey(className);
+  const sectionKey = complaintClassKey(sectionName);
+  if (!classKey) return [];
+  const names = new Map();
+  const addTeacher = raw => {
+    const name = complaintTeacherName(raw);
+    if (!name || /^(break|lunch|interval|recess)$/i.test(name)) return;
+    const key = name.toLowerCase();
+    if (!names.has(key)) names.set(key, name);
+  };
+  const sectionMatches = entrySection => !sectionKey || complaintClassKey(entrySection) === sectionKey;
+  classTimetableEntries.forEach(entry => {
+    if (entry.entryType && entry.entryType !== "Class") return;
+    const parsed = splitStudentClassSection(entry.classSection || "");
+    const entryClass = entry.className || parsed.klass;
+    const entrySection = entry.sectionName || parsed.section;
+    if (complaintClassKey(entryClass) !== classKey) return;
+    if (!sectionMatches(entrySection)) return;
+    addTeacher(entry.teacher);
+  });
+  staffMembers.forEach(staff => {
+    if (["disabled", "inactive"].includes(String(staff.status || "").trim().toLowerCase())) return;
+    if (complaintClassKey(getClassTeacherClass(staff)) !== classKey) return;
+    if (!sectionMatches(getClassTeacherSection(staff))) return;
+    addTeacher(staff.name);
+  });
+  return [...names.values()].sort((a, b) => a.localeCompare(b, undefined, {numeric: true, sensitivity: "base"}));
+}
+
+function renderTeacherComplaintOptions() {
+  if (!teacherComplaintForm) return;
+  const classSelect = teacherComplaintForm.elements.className;
+  const sectionSelect = teacherComplaintForm.elements.sectionName;
+  const teacherSelect = teacherComplaintForm.elements.personName;
+  if (!classSelect || !sectionSelect || !teacherSelect) return;
+  const classes = getAdmissionClassOptions();
+  const currentClass = classSelect.value || "";
+  const currentSection = sectionSelect.value || "";
+  const currentTeacher = teacherSelect.value || "";
+  classSelect.innerHTML = `<option value="">Select Class</option>${classes.map(className => `<option value="${escapeHtml(className)}">${escapeHtml(className)}</option>`).join("")}`;
+  if (currentClass && classes.includes(currentClass)) classSelect.value = currentClass;
+  const className = classSelect.value || "";
+  const knownSections = className ? getComplaintSectionsForClass(className) : [];
+  const sections = knownSections.length ? knownSections : (className ? getAdmissionSectionOptions() : []);
+  sectionSelect.innerHTML = `<option value="">${className ? "Select Section" : "Select class first"}</option>${sections.map(section => `<option value="${escapeHtml(section)}">${escapeHtml(section)}</option>`).join("")}`;
+  if (currentSection && sections.includes(currentSection)) sectionSelect.value = currentSection;
+  const sectionName = sectionSelect.value || "";
+  const teachers = getTeachersForComplaintClass(className, sectionName);
+  const teacherPlaceholder = !className
+    ? "Select class first"
+    : (teachers.length ? "Select Teacher" : "No teacher for this class");
+  teacherSelect.innerHTML = `<option value="">${escapeHtml(teacherPlaceholder)}</option>${teachers.map(name => `<option value="${escapeHtml(name)}">${escapeHtml(name)}</option>`).join("")}`;
+  if (currentTeacher && teachers.includes(currentTeacher)) teacherSelect.value = currentTeacher;
+  if (teacherComplaintForm.elements.date && !teacherComplaintForm.elements.date.value) {
+    teacherComplaintForm.elements.date.value = toDateInputValue(new Date());
+  }
+}
+
+teacherComplaintForm?.elements.className?.addEventListener("change", renderTeacherComplaintOptions);
+teacherComplaintForm?.elements.sectionName?.addEventListener("change", renderTeacherComplaintOptions);
+
 teacherComplaintForm?.addEventListener("submit", event => {
   event.preventDefault();
   const data = new FormData(teacherComplaintForm);
   const activeStaff = getActiveTeacherStaff();
+  const className = String(data.get("className") || "").trim();
+  const sectionName = String(data.get("sectionName") || "").trim();
   const complaint = {
     id: `complaint-${Date.now()}`,
     date: formatDateDDMMYYYY(data.get("date") || new Date()),
     forType: String(data.get("forType") || "Student").trim(),
-    personName: String(data.get("personName") || activeStaff?.name || "").trim(),
+    personName: String(data.get("personName") || "").trim(),
     mobile: "",
-    classSection: String(data.get("classSection") || "").trim(),
+    className,
+    sectionName,
+    classSection: [className, sectionName].filter(Boolean).join(" "),
     category: String(data.get("category") || "Academic").trim(),
     priority: String(data.get("priority") || "Normal").trim(),
     status: "Open",
@@ -16638,14 +16730,13 @@ teacherComplaintForm?.addEventListener("submit", event => {
     details: String(data.get("details") || "").trim(),
     source: "Teacher"
   };
-  if (!complaint.personName || !complaint.details) {
-    showToast("Teacher name and complaint details required.");
+  if (!className || !complaint.personName || !complaint.details) {
+    showToast("Class, teacher name and complaint details required.");
     return;
   }
   complaintRecords.unshift(complaint);
   teacherComplaintForm.reset();
-  teacherComplaintForm.elements.date.value = toDateInputValue(new Date());
-  if (activeStaff?.name) teacherComplaintForm.elements.personName.value = activeStaff.name;
+  renderTeacherComplaintOptions();
   saveAppState();
   renderComplaintsDesk();
   showToast("Teacher complaint sent to complaint desk.");
@@ -19929,7 +20020,7 @@ if (initialHashView === "smartBusTracking") {
   setTimeout(() => openViewFromHash(), 250);
 }
 if (complaintRegisterForm) complaintRegisterForm.elements.date.value = toDateInputValue(new Date());
-if (teacherComplaintForm) teacherComplaintForm.elements.date.value = toDateInputValue(new Date());
+renderTeacherComplaintOptions();
 renderStaffTeachingSubjectField();
 renderStaffBiometricDevice();
 setNextStaffId();

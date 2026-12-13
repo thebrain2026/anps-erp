@@ -10687,7 +10687,7 @@ body.modal-open {
   .hero-panel { padding: 18px; }
   .signal-board, .metrics, .control-strip, .kpi-grid, .module-status, .cards, .route-map { grid-template-columns: 1fr; }
   .notice-board-layout, .notice-form { grid-template-columns: 1fr; }
-  .fee-form, .fee-filter-bar, .collection-history-filter, .payment-quick-total, .reminder-form, .staff-details-form, .hr-setup-form, .staff-attendance-tools, .student-user-form { grid-template-columns: 1fr; }
+  .fee-form, .fee-filter-bar, .collection-history-filter, .payment-quick-total, .reminder-form, .staff-details-form, .hr-setup-form, .staff-attendance-tools, .student-user-form, .front-office-form { grid-template-columns: 1fr; }
   .switch-line { grid-template-columns: 34px 1fr; }
   .switch-line input[type="checkbox"] { grid-column: 2; justify-self: start; }
   .student-due-access-bottom { grid-template-columns: 1fr; }
