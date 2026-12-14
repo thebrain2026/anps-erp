@@ -9925,7 +9925,12 @@ function queueFinanceHeavySlice(token, run) {
   if (token !== financeHeavyRenderToken) return;
   financeHeavyRenderTimer = setTimeout(() => {
     if (token !== financeHeavyRenderToken) return;
-    run();
+    try {
+      run();
+    } catch (error) {
+      console.warn("Collection update paused so the page could keep moving.", error);
+      if (token === financeHeavyRenderToken) stopFinanceHeavyAggregates();
+    }
   }, 0);
 }
 
