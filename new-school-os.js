@@ -489,6 +489,7 @@ const transportAssignVehicleForm = document.getElementById("transportAssignVehic
 const transportRoutePickupForm = document.getElementById("transportRoutePickupForm");
 let activeFilter = "All";
 let activeDashboardFeeMonth = "";
+let dashboardFeePopupRequest = 0;
 let editingAdmissionNo = "";
 let editingAdmissionEnquiryIndex = -1;
 let editingComplaintIndex = -1;
@@ -10121,16 +10122,7 @@ function getDashboardFeeMonthDetails(month = "") {
   return monthTotals;
 }
 
-function openDashboardFeeMonthDetails(month = "") {
-  const modal = document.getElementById("monthlyFeeDetailsModal");
-  const box = document.getElementById("monthlyFeeDetailsBody");
-  const title = document.getElementById("monthlyFeeDetailsTitle");
-  if (!modal || !box) return;
-  const selectedMonth = String(month || "").trim();
-  if (!selectedMonth) {
-    box.innerHTML = "";
-    return;
-  }
+function paintDashboardFeeMonthDetails(selectedMonth, box, title) {
   const details = getDashboardFeeMonthDetails(selectedMonth);
   const headRows = [...details.heads.entries()]
     .map(([head, info]) => {
@@ -10167,8 +10159,28 @@ function openDashboardFeeMonthDetails(month = "") {
       ${details.discount > 0 ? `<div class="discount"><span>Discount adjusted</span><strong>${formatRs(details.discount)}</strong></div>` : ""}
     </div>
   `;
+}
+
+function openDashboardFeeMonthDetails(month = "") {
+  const modal = document.getElementById("monthlyFeeDetailsModal");
+  const box = document.getElementById("monthlyFeeDetailsBody");
+  const title = document.getElementById("monthlyFeeDetailsTitle");
+  if (!modal || !box) return;
+  const selectedMonth = String(month || "").trim();
+  if (!selectedMonth) {
+    box.innerHTML = "";
+    return;
+  }
+  if (title) title.textContent = `${selectedMonth} Collection Details`;
+  box.innerHTML = `<div class="monthly-fee-detail-head"><strong>${escapeHtml(selectedMonth)} Collection Details</strong></div>`;
   modal.setAttribute("aria-hidden", "false");
   document.body.classList.add("modal-open");
+  const requestId = ++dashboardFeePopupRequest;
+  setTimeout(() => {
+    if (requestId !== dashboardFeePopupRequest) return;
+    if (modal.getAttribute("aria-hidden") !== "false") return;
+    paintDashboardFeeMonthDetails(selectedMonth, box, title);
+  }, 0);
 }
 
 function closeDashboardFeeMonthDetails() {
@@ -18531,7 +18543,11 @@ document.addEventListener("click", event => {
   const dashboardFeeMonthButton = event.target.closest("[data-dashboard-fee-month]");
   if (dashboardFeeMonthButton) {
     activeDashboardFeeMonth = dashboardFeeMonthButton.dataset.dashboardFeeMonth || "";
-    renderFinanceSession(false);
+    document.querySelectorAll("[data-dashboard-fee-month]").forEach(button => {
+      const selected = button.dataset.dashboardFeeMonth === activeDashboardFeeMonth;
+      button.classList.toggle("active", selected);
+      button.setAttribute("aria-pressed", selected ? "true" : "false");
+    });
     openDashboardFeeMonthDetails(activeDashboardFeeMonth);
     return;
   }
