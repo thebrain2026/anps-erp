@@ -192,6 +192,8 @@ let backendSaveRetryCount = 0;
 let transportBackendSavePending = false;
 let backendNetworkFailCount = 0;
 let backendLastHealthOkAt = 0;
+let lastUiInteractionAt = 0;
+let appStateCommitTimer = null;
 const BACKEND_SAVE_DEBOUNCE_MS = 250;
 const BACKEND_AUTO_SYNC_INTERVAL_MS = 8000;
 const BACKEND_LOCAL_SAVE_GUARD_MS = 2500;
@@ -1756,6 +1758,23 @@ async function processBackendSaveQueue() {
   }
 }
 
+function commitAppStateSnapshot() {
+  appStateCommitTimer = null;
+  try {
+    normalizeStudentUserLoginIds();
+    normalizeStudentContactFields();
+    pruneExpiredHomeworkAttachments();
+    const snapshot = getAppStateSnapshot();
+    const rollbackRawState = localStorage.getItem(STORAGE_KEY) || "";
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
+    setTopbarSaveStatus("saved");
+    queueBackendSave(snapshot, rollbackRawState);
+  } catch (error) {
+    console.warn("Could not save school data.", error);
+    setTopbarSaveStatus("saved");
+  }
+}
+
 function saveAppState() {
   try {
     if (!canSaveOnlineNow()) {
@@ -1764,15 +1783,9 @@ function saveAppState() {
       return false;
     }
     setTopbarSaveStatus("saving");
-    normalizeStudentUserLoginIds();
-    normalizeStudentContactFields();
-    pruneExpiredHomeworkAttachments();
-    const snapshot = getAppStateSnapshot();
-    const rollbackRawState = localStorage.getItem(STORAGE_KEY) || "";
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(snapshot));
-    setTopbarSaveStatus("saved");
-    updateTopbarSystemStatus();
-    return queueBackendSave(snapshot, rollbackRawState);
+    clearTimeout(appStateCommitTimer);
+    appStateCommitTimer = setTimeout(commitAppStateSnapshot, 16);
+    return true;
   } catch (error) {
     console.warn("Could not save school data.", error);
     return false;
@@ -2499,27 +2512,19 @@ function scheduleBackendReconnect() {
 
 function updateTopbarSystemStatus() {
   const role = document.getElementById("topbarCurrentRole");
-  const alerts = document.getElementById("topbarAlerts");
   syncActiveSchoolFromUser();
   if (role) {
     role.textContent = getCurrentTopbarRole();
     role.title = `${activeSchoolName} (${activeSchoolId})`;
   }
   updateRoleBasedNavigation();
-  if (alerts) {
-    const report = typeof getSystemHealthReport === "function" ? getSystemHealthReport() : {issues: []};
-    const issues = report.issues || [];
-    alerts.textContent = `Alerts: ${issues.length}`;
-    alerts.classList.toggle("has-alerts", issues.length > 0);
-    alerts.title = issues.length ? issues.map(issue => `${issue.type}: ${issue.title}`).join("\n") : "No current system health alert.";
-  }
 }
 
 function renderDashboardHeavyParts() {
   renderDailyCashTrendChart();
   renderModules();
   renderSessions();
-  renderFinanceSession(false);
+  renderFinanceSession(false, {deferHeavy: true});
   updateTopbarSystemStatus();
 }
 
@@ -8671,11 +8676,9 @@ function updateAccessPermissionGroupTickStates() {
 }
 
 function persistRolePermissionLocally() {
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(getAppStateSnapshot()));
-  } catch (error) {
-    console.warn("Could not persist permission draft locally.", error);
-  }
+  setTopbarSaveStatus("saving");
+  clearTimeout(appStateCommitTimer);
+  appStateCommitTimer = setTimeout(commitAppStateSnapshot, 16);
 }
 
 function syncPermissionInputsToRole(roleName = document.getElementById("accessPermissionRole")?.value || "") {
@@ -15588,30 +15591,20 @@ function showSecurityBackupReminder() {
 }
 
 function refreshAllAfterSecurityClean() {
-  try {
-    if (!document.querySelector(".view.active")) {
-      views.forEach(view => view.classList.toggle("active", view.id === "dashboard"));
-      navButtons.forEach(button => button.classList.toggle("active", button.dataset.view === "dashboard"));
-      pageTitle.textContent = titleMap.dashboard || "Dashboard";
+  clearTimeout(viewRenderTimer);
+  viewRenderTimer = setTimeout(() => {
+    try {
+      const activeView = document.querySelector(".view.active")?.id || "dashboard";
+      renderActiveView(activeView);
+    } catch (error) {
+      console.warn("ERP refresh recovered after sync.", error);
     }
-    setNextReceiptNo();
-    renderDashboardOnly();
-    renderActiveView();
-    renderStaffTeachingSubjectField();
-    renderStaffBiometricDevice();
-    setNextStaffId();
-    renderStaffPhotoPreview();
-  } catch (error) {
-    console.warn("ERP refresh recovered after sync.", error);
-    views.forEach(view => view.classList.toggle("active", view.id === "dashboard"));
-    navButtons.forEach(button => button.classList.toggle("active", button.dataset.view === "dashboard"));
-    pageTitle.textContent = titleMap.dashboard || "Dashboard";
-    renderDashboardOnly();
-  }
+  }, 0);
 }
 
 function isBackendAutoSyncPaused() {
   if (backendHydrating || document.hidden) return true;
+  if (lastUiInteractionAt && Date.now() - lastUiInteractionAt < 5000) return true;
   if (document.body.classList.contains("modal-open")) return true;
   if (backendSaveTimer) return true;
   if (backendSaveInFlight) return true;
@@ -18966,6 +18959,7 @@ document.getElementById("topbarAlerts")?.addEventListener("click", () => {
 document.getElementById("topbarLogout")?.addEventListener("click", () => {
   const roleName = getCurrentTopbarRole();
   saveAppState();
+  if (appStateCommitTimer) commitAppStateSnapshot();
   backendFetch("/api/logout", {
     method: "POST",
     headers: backendHeaders({"Content-Type": "application/json"}),
@@ -20032,11 +20026,19 @@ window.addEventListener("load", () => {
   openViewFromHash();
 });
 document.addEventListener("submit", blockOfflineWriteAction, true);
+document.addEventListener("pointerdown", () => {
+  lastUiInteractionAt = Date.now();
+}, true);
 document.addEventListener("visibilitychange", () => {
-  requestImmediateBackendPull();
+  if (document.hidden) {
+    if (appStateCommitTimer) commitAppStateSnapshot();
+    return;
+  }
+  lastUiInteractionAt = Date.now();
 });
-window.addEventListener("focus", requestImmediateBackendPull);
-window.addEventListener("pageshow", requestImmediateBackendPull);
+window.addEventListener("beforeunload", () => {
+  if (appStateCommitTimer) commitAppStateSnapshot();
+});
 window.addEventListener("online", () => {
   setTopbarNetworkStatus("checking");
   initializeBackendSync();
