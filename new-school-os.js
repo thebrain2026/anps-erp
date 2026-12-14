@@ -2643,6 +2643,7 @@ function setView(viewName, options = {}) {
     showToast(`${getCurrentTopbarRole()} role does not have access to ${titleMap[viewName] || viewName}.`);
     return;
   }
+  stopFinanceHeavyAggregates();
   const currentView = document.querySelector(".view.active")?.id || "";
   if (!options.skipHistory && currentView && currentView !== viewName) {
     viewHistoryStack.push(currentView);
@@ -4208,68 +4209,76 @@ function getDailyCollectionPaymentDedupeKey(admissionNo = "", payment = {}, date
   return `${receiptKey}|${dayKey}`;
 }
 
+function rememberDailyCollectionPayments(dailyMap, seenPaymentLines, admissionNo, payments) {
+  const student = findStudentByAdmissionNo(admissionNo);
+  const displayAdmissionNo = student?.admissionNo || String(admissionNo || "").replace(/\s*\/\s*/g, "/");
+  (payments || []).forEach(payment => {
+    if (!isDailyCollectionReceiptBacked(payment)) return;
+    if (isPaymentReceiptDeleted(deletedPaymentReceipts, activeSession, admissionNo, payment.receipt)) return;
+    const dateLabel = formatDateDDMMYYYY(payment.date);
+    const dedupeKey = getDailyCollectionPaymentDedupeKey(admissionNo, payment, dateLabel);
+    if (seenPaymentLines.has(dedupeKey)) return;
+    seenPaymentLines.add(dedupeKey);
+    if (!dailyMap.has(dateLabel)) {
+      dailyMap.set(dateLabel, {
+        date: dateLabel,
+        receipts: new Set(),
+        students: new Set(),
+        roles: new Set(),
+        details: [],
+        bank: 0,
+        cash: 0,
+        fine: 0,
+        discount: 0,
+        total: 0
+      });
+    }
+    const row = dailyMap.get(dateLabel);
+    const allocations = Array.isArray(payment.allocations) ? payment.allocations : [];
+    const grossTotal = allocations.length
+      ? allocations.reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0)
+      : Number(payment.amount || 0);
+    const fine = allocations
+      .filter(allocation => ["Tuition Late Fine", "Transport Late Fine"].includes(allocation.head))
+      .reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0);
+    const discount = Number(payment.discountAmount || 0);
+    const total = Math.max(grossTotal - discount, 0);
+    const split = getPaymentSplitForAmount(payment, total);
+    row.receipts.add(payment.receipt || "-");
+    row.students.add(student?.name || displayAdmissionNo || "-");
+    row.roles.add(payment.by || payment.entryRole || payment.role || "-");
+    row.details.push({
+      admissionNo: displayAdmissionNo,
+      studentName: student?.name || "-",
+      receipt: payment.receipt || "-",
+      role: payment.by || payment.entryRole || payment.role || "-",
+      bank: split.bank,
+      cash: split.cash,
+      fine,
+      discount,
+      total,
+      remarks: payment.remarks || "-"
+    });
+    row.bank += split.bank;
+    row.cash += split.cash;
+    row.fine += fine;
+    row.discount += discount;
+    row.total += total;
+  });
+}
+
+function finishDailyCollectionReportRows(dailyMap) {
+  return [...dailyMap.values()].sort((a, b) => parseDateDDMMYYYY(b.date) - parseDateDDMMYYYY(a.date));
+}
+
 function getDailyCollectionReportRows() {
   const sessionPayments = getDailyCollectionSessionPayments();
   const dailyMap = new Map();
   const seenPaymentLines = new Set();
   Object.entries(sessionPayments).forEach(([admissionNo, payments]) => {
-    const student = findStudentByAdmissionNo(admissionNo);
-    const displayAdmissionNo = student?.admissionNo || String(admissionNo || "").replace(/\s*\/\s*/g, "/");
-    (payments || []).forEach(payment => {
-      if (!isDailyCollectionReceiptBacked(payment)) return;
-      if (isPaymentReceiptDeleted(deletedPaymentReceipts, activeSession, admissionNo, payment.receipt)) return;
-      const dateLabel = formatDateDDMMYYYY(payment.date);
-      const dedupeKey = getDailyCollectionPaymentDedupeKey(admissionNo, payment, dateLabel);
-      if (seenPaymentLines.has(dedupeKey)) return;
-      seenPaymentLines.add(dedupeKey);
-      if (!dailyMap.has(dateLabel)) {
-        dailyMap.set(dateLabel, {
-          date: dateLabel,
-          receipts: new Set(),
-          students: new Set(),
-          roles: new Set(),
-          details: [],
-          bank: 0,
-          cash: 0,
-          fine: 0,
-          discount: 0,
-          total: 0
-        });
-      }
-      const row = dailyMap.get(dateLabel);
-      const allocations = Array.isArray(payment.allocations) ? payment.allocations : [];
-      const grossTotal = allocations.length
-        ? allocations.reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0)
-        : Number(payment.amount || 0);
-      const fine = allocations
-        .filter(allocation => ["Tuition Late Fine", "Transport Late Fine"].includes(allocation.head))
-        .reduce((sum, allocation) => sum + Number(allocation.amount || 0), 0);
-      const discount = Number(payment.discountAmount || 0);
-      const total = Math.max(grossTotal - discount, 0);
-      const split = getPaymentSplitForAmount(payment, total);
-      row.receipts.add(payment.receipt || "-");
-      row.students.add(student?.name || displayAdmissionNo || "-");
-      row.roles.add(payment.by || payment.entryRole || payment.role || "-");
-      row.details.push({
-        admissionNo: displayAdmissionNo,
-        studentName: student?.name || "-",
-        receipt: payment.receipt || "-",
-        role: payment.by || payment.entryRole || payment.role || "-",
-        bank: split.bank,
-        cash: split.cash,
-        fine,
-        discount,
-        total,
-        remarks: payment.remarks || "-"
-      });
-      row.bank += split.bank;
-      row.cash += split.cash;
-      row.fine += fine;
-      row.discount += discount;
-      row.total += total;
-    });
+    rememberDailyCollectionPayments(dailyMap, seenPaymentLines, admissionNo, payments);
   });
-  return [...dailyMap.values()].sort((a, b) => parseDateDDMMYYYY(b.date) - parseDateDDMMYYYY(a.date));
+  return finishDailyCollectionReportRows(dailyMap);
 }
 
 function getBankBookRows() {
@@ -7474,10 +7483,9 @@ function renderAnnualCalendar() {
   `;
 }
 
-function renderDues() {
+function renderDues(followUps = getDashboardDueFollowUps()) {
   const table = document.getElementById("dueTable");
   if (!table) return;
-  const followUps = getDashboardDueFollowUps();
   table.innerHTML = followUps.map(item => `
     <tr>
       <td>
@@ -7497,53 +7505,68 @@ function getRunningAcademicMonth() {
   return ACADEMIC_MONTHS[getAcademicMonthIndexForDate(new Date())] || ACADEMIC_MONTHS[0];
 }
 
-function getDashboardDueStudentsSummary() {
-  const dueStudents = new Map();
-  const monthStudentKeys = ACADEMIC_MONTHS.reduce((map, month) => {
-    map[month] = new Set();
-    return map;
-  }, {});
-  const today = new Date();
-  getActiveStudents().forEach(student => {
-    const admissionKey = normalizeAdmissionNo(student.admissionNo || "");
-    const key = admissionKey || `name:${String(student.name || "").trim().toLowerCase()}` || `student-${dueStudents.size}`;
-    let studentDue = 0;
-    getLedgerRows(student).forEach(row => {
-      if (!Array.isArray(row.months) || !row.months.length) return;
-      row.months.forEach(month => {
-        if (getAcademicMonthDate(month, 1) > today) return;
-        const item = getSearchDueMonthItem(student, row, month);
-        if (!item) return;
-        studentDue += Number(item.total || 0);
-        monthStudentKeys[month]?.add(key);
-      });
+function createDashboardDueStudentBuckets() {
+  return {
+    dueStudents: new Map(),
+    monthStudentKeys: ACADEMIC_MONTHS.reduce((map, month) => {
+      map[month] = new Set();
+      return map;
+    }, {})
+  };
+}
+
+function addDashboardDueStudent(buckets, student, today = new Date()) {
+  const admissionKey = normalizeAdmissionNo(student.admissionNo || "");
+  const key = admissionKey || `name:${String(student.name || "").trim().toLowerCase()}` || `student-${buckets.dueStudents.size}`;
+  let studentDue = 0;
+  getLedgerRows(student).forEach(row => {
+    if (!Array.isArray(row.months) || !row.months.length) return;
+    row.months.forEach(month => {
+      if (getAcademicMonthDate(month, 1) > today) return;
+      const item = getSearchDueMonthItem(student, row, month);
+      if (!item) return;
+      studentDue += Number(item.total || 0);
+      buckets.monthStudentKeys[month]?.add(key);
     });
-    if (studentDue > 0) dueStudents.set(key, studentDue);
   });
-  const totalDue = [...dueStudents.values()].reduce((sum, amount) => sum + Number(amount || 0), 0);
+  if (studentDue > 0) buckets.dueStudents.set(key, studentDue);
+}
+
+function finalizeDashboardDueStudents(buckets) {
+  const totalDue = [...buckets.dueStudents.values()].reduce((sum, amount) => sum + Number(amount || 0), 0);
   const monthBreakdown = ACADEMIC_MONTHS
-    .map(month => ({month, count: monthStudentKeys[month]?.size || 0}))
+    .map(month => ({month, count: buckets.monthStudentKeys[month]?.size || 0}))
     .filter(item => item.count > 0);
   return {
-    studentCount: dueStudents.size,
+    studentCount: buckets.dueStudents.size,
     totalDue,
     monthCount: monthBreakdown.length,
     monthBreakdown
   };
 }
 
-function renderDashboardDueStudents() {
+function getDashboardDueStudentsSummary() {
+  const buckets = createDashboardDueStudentBuckets();
+  const today = new Date();
+  getActiveStudents().forEach(student => addDashboardDueStudent(buckets, student, today));
+  return finalizeDashboardDueStudents(buckets);
+}
+
+function paintDashboardDueStudents(summary) {
   const monthEl = document.getElementById("dashboardDueStudentsMonth");
   const countEl = document.getElementById("dashboardDueStudentsCount");
   const amountEl = document.getElementById("dashboardDueStudentsAmount");
   if (!monthEl || !countEl || !amountEl) return;
-  const summary = getDashboardDueStudentsSummary();
   // Example: Apr-10, May-13, Jun-16 — months with zero dues stay hidden.
   monthEl.textContent = summary.monthBreakdown.length
     ? summary.monthBreakdown.map(item => `${item.month}-${item.count}`).join(", ")
     : "No dues";
   countEl.textContent = summary.studentCount.toLocaleString("en-IN");
   amountEl.textContent = `Due amount ${formatRs(summary.totalDue)}`;
+}
+
+function renderDashboardDueStudents() {
+  paintDashboardDueStudents(getDashboardDueStudentsSummary());
 }
 
 function getLateFinePaymentProfile(student = {}) {
@@ -7614,47 +7637,53 @@ function getLateFinePaymentProfile(student = {}) {
   };
 }
 
-function getDashboardDueFollowUps() {
-  return getActiveStudents().map(student => {
-    const lateProfile = getLateFinePaymentProfile(student);
-    const dueRows = getLedgerRows(student).map(row => {
-      if (Array.isArray(row.months) && row.months.length) {
-        const details = getSearchDueMonthDetails(student, row).filter(item => {
-          if (!item?.month) return true;
-          return getAcademicMonthDate(item.month, 16) <= new Date() || Number(item.fine || 0) > 0;
-        });
-        const due = details.reduce((sum, item) => sum + Number(item.total || 0), 0);
-        const fine = details.reduce((sum, item) => sum + Number(item.fine || 0), 0);
-        const months = details.map(item => item.month);
-        return due > 0 ? {...row, due, fine, period: formatMonthPeriod(months), details} : null;
-      }
-      return Number(row.due || 0) > 0 ? row : null;
-    }).filter(Boolean);
-    const totalDue = dueRows.reduce((sum, row) => sum + Number(row.due || 0), 0);
-    if (totalDue <= 0 && !lateProfile.isLatePayer) return null;
-    const fineDue = dueRows.reduce((sum, row) => sum + Number(row.fine || 0), 0);
-    const heads = dueRows.map(row => row.name).filter(Boolean);
-    const periods = dueRows.flatMap(row => row.details?.map(item => item.month) || [row.period]).filter(Boolean);
-    const status = fineDue > 0 ? "High Priority" : totalDue >= 5000 ? "Call Today" : lateProfile.isLatePayer ? "Late Payer" : "Pending";
-    const summary = totalDue > 0
-      ? `${[...new Set(heads)].slice(0, 2).join(", ")}${heads.length > 2 ? " +" : ""}${periods.length ? ` | ${[...new Set(periods)].slice(0, 3).join(", ")}` : ""}${lateProfile.isLatePayer ? ` | 3-month late pattern` : ""}`
-      : `3 consecutive late-fine months${lateProfile.latestDate ? ` | Last ${formatDateDDMMYYYY(lateProfile.latestDate)}` : ""}`;
-    return {
-      admissionNo: student.admissionNo || "",
-      studentName: student.name || "Student",
-      className: student.klass || student.className || student.class || "-",
-      mobile: student.mobile || student.fatherMobile || student.motherMobile || "",
-      totalDue,
-      fineDue,
-      lateFineCount: lateProfile.count,
-      lateFinePaid: lateProfile.totalFinePaid,
-      status,
-      priorityClass: status === "High Priority" ? "red" : status === "Call Today" || status === "Late Payer" ? "amber" : "blue",
-      summary
-    };
-  }).filter(Boolean)
+function getDashboardDueFollowUpForStudent(student) {
+  const lateProfile = getLateFinePaymentProfile(student);
+  const dueRows = getLedgerRows(student).map(row => {
+    if (Array.isArray(row.months) && row.months.length) {
+      const details = getSearchDueMonthDetails(student, row).filter(item => {
+        if (!item?.month) return true;
+        return getAcademicMonthDate(item.month, 16) <= new Date() || Number(item.fine || 0) > 0;
+      });
+      const due = details.reduce((sum, item) => sum + Number(item.total || 0), 0);
+      const fine = details.reduce((sum, item) => sum + Number(item.fine || 0), 0);
+      const months = details.map(item => item.month);
+      return due > 0 ? {...row, due, fine, period: formatMonthPeriod(months), details} : null;
+    }
+    return Number(row.due || 0) > 0 ? row : null;
+  }).filter(Boolean);
+  const totalDue = dueRows.reduce((sum, row) => sum + Number(row.due || 0), 0);
+  if (totalDue <= 0 && !lateProfile.isLatePayer) return null;
+  const fineDue = dueRows.reduce((sum, row) => sum + Number(row.fine || 0), 0);
+  const heads = dueRows.map(row => row.name).filter(Boolean);
+  const periods = dueRows.flatMap(row => row.details?.map(item => item.month) || [row.period]).filter(Boolean);
+  const status = fineDue > 0 ? "High Priority" : totalDue >= 5000 ? "Call Today" : lateProfile.isLatePayer ? "Late Payer" : "Pending";
+  const summary = totalDue > 0
+    ? `${[...new Set(heads)].slice(0, 2).join(", ")}${heads.length > 2 ? " +" : ""}${periods.length ? ` | ${[...new Set(periods)].slice(0, 3).join(", ")}` : ""}${lateProfile.isLatePayer ? ` | 3-month late pattern` : ""}`
+    : `3 consecutive late-fine months${lateProfile.latestDate ? ` | Last ${formatDateDDMMYYYY(lateProfile.latestDate)}` : ""}`;
+  return {
+    admissionNo: student.admissionNo || "",
+    studentName: student.name || "Student",
+    className: student.klass || student.className || student.class || "-",
+    mobile: student.mobile || student.fatherMobile || student.motherMobile || "",
+    totalDue,
+    fineDue,
+    lateFineCount: lateProfile.count,
+    lateFinePaid: lateProfile.totalFinePaid,
+    status,
+    priorityClass: status === "High Priority" ? "red" : status === "Call Today" || status === "Late Payer" ? "amber" : "blue",
+    summary
+  };
+}
+
+function rankDashboardDueFollowUps(rows) {
+  return rows.filter(Boolean)
     .sort((a, b) => b.fineDue - a.fineDue || b.totalDue - a.totalDue || b.lateFineCount - a.lateFineCount || b.lateFinePaid - a.lateFinePaid)
     .slice(0, 8);
+}
+
+function getDashboardDueFollowUps() {
+  return rankDashboardDueFollowUps(getActiveStudents().map(getDashboardDueFollowUpForStudent));
 }
 
 function getSelectedNoticeOptions(select) {
@@ -9854,25 +9883,58 @@ function renderFinanceSessionShell() {
   return session;
 }
 
+let financeHeavyRenderTimer = null;
+let financeHeavyRenderToken = 0;
+let financeFeeBookRenderTimer = null;
+let financeHeavyNoteRestore = "";
+let financeHeavyFollowUpRestore = "";
+const FINANCE_HEAVY_SLICE_MS = 8;
+
 function markFinanceHeavyAggregatesLoading() {
   const feesNote = document.getElementById("kpiFeesNote");
-  if (feesNote) feesNote.textContent = "Updating collections…";
+  if (feesNote && feesNote.textContent !== "Updating collections…") {
+    financeHeavyNoteRestore = feesNote.textContent;
+    feesNote.textContent = "Updating collections…";
+  }
   const followUpsNote = document.getElementById("kpiFollowUpsNote");
-  if (followUpsNote) followUpsNote.textContent = "Updating…";
-  const dueTable = document.getElementById("dueTable");
-  if (dueTable && !dueTable.dataset.financeHeavyReady) {
-    dueTable.innerHTML = `<tr><td colspan="4">Updating due follow-ups…</td></tr>`;
+  if (followUpsNote && followUpsNote.textContent !== "Updating…") {
+    financeHeavyFollowUpRestore = followUpsNote.textContent;
+    followUpsNote.textContent = "Updating…";
   }
 }
 
-function renderFinanceSessionHeavyAggregates() {
-  const dashboardMonthly = getDashboardMonthlyFeeCollectionSummary();
-  const dashboardFollowUps = getDashboardDueFollowUps();
-  const dashboardHighPriority = dashboardFollowUps.filter(item => item.status === "High Priority").length;
+function restoreFinanceHeavyNotesIfPending() {
+  const feesNote = document.getElementById("kpiFeesNote");
+  if (feesNote && feesNote.textContent === "Updating collections…" && financeHeavyNoteRestore) {
+    feesNote.textContent = financeHeavyNoteRestore;
+  }
+  const followUpsNote = document.getElementById("kpiFollowUpsNote");
+  if (followUpsNote && followUpsNote.textContent === "Updating…" && financeHeavyFollowUpRestore) {
+    followUpsNote.textContent = financeHeavyFollowUpRestore;
+  }
+}
+
+function stopFinanceHeavyAggregates() {
+  financeHeavyRenderToken += 1;
+  clearTimeout(financeHeavyRenderTimer);
+  financeHeavyRenderTimer = null;
+  restoreFinanceHeavyNotesIfPending();
+}
+
+function queueFinanceHeavySlice(token, run) {
+  if (token !== financeHeavyRenderToken) return;
+  financeHeavyRenderTimer = setTimeout(() => {
+    if (token !== financeHeavyRenderToken) return;
+    run();
+  }, 0);
+}
+
+function paintDashboardFeeCollection(dashboardMonthly) {
   const feesCollected = document.getElementById("kpiFeesCollected");
   if (feesCollected) feesCollected.textContent = formatRs(dashboardMonthly.collected);
   const feesNote = document.getElementById("kpiFeesNote");
   if (feesNote) feesNote.textContent = "Payment-date collections";
+  financeHeavyNoteRestore = "Payment-date collections";
   const monthlyBreakdown = document.getElementById("kpiFeesMonthlyBreakdown");
   if (monthlyBreakdown) {
     monthlyBreakdown.innerHTML = dashboardMonthly.monthlyBreakdown.map(item => `
@@ -9882,59 +9944,127 @@ function renderFinanceSessionHeavyAggregates() {
       </button>
     `).join("");
   }
+}
+
+function paintDashboardFollowUps(dashboardFollowUps) {
+  const dashboardHighPriority = dashboardFollowUps.filter(item => item.status === "High Priority").length;
   const followUpsKpi = document.getElementById("kpiFollowUps");
   const followUpsNote = document.getElementById("kpiFollowUpsNote");
+  const followUpText = `${dashboardHighPriority} high priority`;
   if (followUpsKpi) followUpsKpi.textContent = String(dashboardFollowUps.length).padStart(2, "0");
-  if (followUpsNote) followUpsNote.textContent = `${dashboardHighPriority} high priority`;
-  renderDues();
-  renderDashboardDueStudents();
+  if (followUpsNote) followUpsNote.textContent = followUpText;
+  financeHeavyFollowUpRestore = followUpText;
+  renderDues(dashboardFollowUps);
   const dueTable = document.getElementById("dueTable");
   if (dueTable) dueTable.dataset.financeHeavyReady = "1";
 }
 
-let financeHeavyRenderTimer = null;
-let financeHeavyRenderToken = 0;
-let financeFeeBookRenderTimer = null;
-
-function scheduleFinanceHeavyAggregates(includeTables = false) {
-  clearTimeout(financeHeavyRenderTimer);
-  const token = ++financeHeavyRenderToken;
-  const run = () => {
-    if (token !== financeHeavyRenderToken) return;
-    renderFinanceSessionHeavyAggregates();
-    if (!includeTables) return;
-    resetFeeMasterEditing();
-    resetFeeGroupEditing();
-    renderFeeMaster();
-    renderFeeGroups();
-    renderDueFeesSearch();
-  };
-  const start = () => {
-    financeHeavyRenderTimer = setTimeout(run, 0);
-  };
-  if (typeof requestIdleCallback === "function") {
-    requestIdleCallback(start, {timeout: 400});
-  } else {
-    financeHeavyRenderTimer = setTimeout(run, 50);
-  }
-}
-
-function renderFinanceSession(includeTables = true, options = {}) {
-  renderFinanceSessionShell();
-  if (options.deferHeavy) {
-    markFinanceHeavyAggregatesLoading();
-    scheduleFinanceHeavyAggregates(includeTables);
-    return;
-  }
-  financeHeavyRenderToken += 1;
-  clearTimeout(financeHeavyRenderTimer);
-  renderFinanceSessionHeavyAggregates();
-  if (!includeTables) return;
+function renderFinanceSessionTables() {
   resetFeeMasterEditing();
   resetFeeGroupEditing();
   renderFeeMaster();
   renderFeeGroups();
-  renderDueFeesSearch();
+  if ((document.querySelector(".view.active")?.id || "") === "dueFeesSearch") renderDueFeesSearch();
+}
+
+function runFinanceHeavyAggregates(token, includeTables = false) {
+  const students = getActiveStudents();
+  const paymentEntries = Object.entries(getDailyCollectionSessionPayments());
+  let index = 0;
+  let expected = 0;
+  const dailyMap = new Map();
+  const seenPaymentLines = new Set();
+
+  const stepExpected = () => {
+    if (token !== financeHeavyRenderToken) return;
+    const started = performance.now();
+    while (index < students.length && performance.now() - started < FINANCE_HEAVY_SLICE_MS) {
+      expected += getStudentDashboardExpectedFee(students[index]);
+      index += 1;
+    }
+    if (index < students.length) {
+      queueFinanceHeavySlice(token, stepExpected);
+      return;
+    }
+    index = 0;
+    queueFinanceHeavySlice(token, stepReceipts);
+  };
+
+  const stepReceipts = () => {
+    if (token !== financeHeavyRenderToken) return;
+    const started = performance.now();
+    while (index < paymentEntries.length && performance.now() - started < FINANCE_HEAVY_SLICE_MS) {
+      const [admissionNo, payments] = paymentEntries[index];
+      rememberDailyCollectionPayments(dailyMap, seenPaymentLines, admissionNo, payments);
+      index += 1;
+    }
+    if (index < paymentEntries.length) {
+      queueFinanceHeavySlice(token, stepReceipts);
+      return;
+    }
+    const monthlyTotals = {};
+    finishDailyCollectionReportRows(dailyMap).forEach(row => {
+      const info = getDashboardCollectionMonthInfo(row.date);
+      if (!info) return;
+      monthlyTotals[info.key] = (monthlyTotals[info.key] || 0) + Number(row.total || 0);
+    });
+    paintDashboardFeeCollection(buildDashboardMonthlyFeeCollectionSummary(expected, monthlyTotals));
+    index = 0;
+    const followUps = [];
+    queueFinanceHeavySlice(token, () => stepFollowUps(followUps));
+  };
+
+  const stepFollowUps = followUps => {
+    if (token !== financeHeavyRenderToken) return;
+    const started = performance.now();
+    while (index < students.length && performance.now() - started < FINANCE_HEAVY_SLICE_MS) {
+      followUps.push(getDashboardDueFollowUpForStudent(students[index]));
+      index += 1;
+    }
+    if (index < students.length) {
+      queueFinanceHeavySlice(token, () => stepFollowUps(followUps));
+      return;
+    }
+    paintDashboardFollowUps(rankDashboardDueFollowUps(followUps));
+    index = 0;
+    const buckets = createDashboardDueStudentBuckets();
+    const today = new Date();
+    queueFinanceHeavySlice(token, () => stepDueStudents(buckets, today));
+  };
+
+  const stepDueStudents = (buckets, today) => {
+    if (token !== financeHeavyRenderToken) return;
+    const started = performance.now();
+    while (index < students.length && performance.now() - started < FINANCE_HEAVY_SLICE_MS) {
+      addDashboardDueStudent(buckets, students[index], today);
+      index += 1;
+    }
+    if (index < students.length) {
+      queueFinanceHeavySlice(token, () => stepDueStudents(buckets, today));
+      return;
+    }
+    paintDashboardDueStudents(finalizeDashboardDueStudents(buckets));
+    if (!includeTables) return;
+    queueFinanceHeavySlice(token, () => {
+      if (token !== financeHeavyRenderToken) return;
+      renderFinanceSessionTables();
+    });
+  };
+
+  queueFinanceHeavySlice(token, stepExpected);
+}
+
+function scheduleFinanceHeavyAggregates(includeTables = false) {
+  clearTimeout(financeHeavyRenderTimer);
+  financeHeavyRenderTimer = null;
+  const token = ++financeHeavyRenderToken;
+  runFinanceHeavyAggregates(token, includeTables);
+}
+
+function renderFinanceSession(includeTables = true) {
+  renderFinanceSessionShell();
+  markFinanceHeavyAggregatesLoading();
+  scheduleFinanceHeavyAggregates(includeTables);
 }
 
 function getCalendarMonthName(dateValue = new Date()) {
@@ -9988,19 +10118,13 @@ function compareDashboardFeeMonthKeys(left, right) {
   return calendarMonths.indexOf(a.month) - calendarMonths.indexOf(b.month);
 }
 
-function getDashboardMonthlyFeeCollectionSummary() {
-  const activeStudents = getActiveStudents();
-  const expected = activeStudents.reduce((sum, student) => {
-    return sum + getStudentFeeItems(student)
-      .filter(item => Array.isArray(item.months) && item.months.length)
-      .reduce((itemSum, item) => itemSum + Number(item.total || 0), 0);
-  }, 0);
-  const monthlyTotals = {};
-  getDailyCollectionReportRows().forEach(row => {
-    const info = getDashboardCollectionMonthInfo(row.date);
-    if (!info) return;
-    monthlyTotals[info.key] = (monthlyTotals[info.key] || 0) + Number(row.total || 0);
-  });
+function getStudentDashboardExpectedFee(student) {
+  return getStudentFeeItems(student)
+    .filter(item => Array.isArray(item.months) && item.months.length)
+    .reduce((itemSum, item) => itemSum + Number(item.total || 0), 0);
+}
+
+function buildDashboardMonthlyFeeCollectionSummary(expected, monthlyTotals) {
   const sessionKeys = ACADEMIC_MONTHS.map(month => getDashboardFeeMonthInfo(month, getAcademicMonthYear(month))?.key).filter(Boolean);
   const extraKeys = Object.keys(monthlyTotals).filter(key => !sessionKeys.includes(key) && Number(monthlyTotals[key] || 0) > 0);
   const monthKeys = [...sessionKeys, ...extraKeys].sort(compareDashboardFeeMonthKeys);
@@ -10020,6 +10144,17 @@ function getDashboardMonthlyFeeCollectionSummary() {
       };
     })
   };
+}
+
+function getDashboardMonthlyFeeCollectionSummary() {
+  const expected = getActiveStudents().reduce((sum, student) => sum + getStudentDashboardExpectedFee(student), 0);
+  const monthlyTotals = {};
+  getDailyCollectionReportRows().forEach(row => {
+    const info = getDashboardCollectionMonthInfo(row.date);
+    if (!info) return;
+    monthlyTotals[info.key] = (monthlyTotals[info.key] || 0) + Number(row.total || 0);
+  });
+  return buildDashboardMonthlyFeeCollectionSummary(expected, monthlyTotals);
 }
 
 function getDashboardFeeHeadStudentStatKey(head = "") {
@@ -20042,8 +20177,12 @@ window.addEventListener("load", () => {
   openViewFromHash();
 });
 document.addEventListener("submit", blockOfflineWriteAction, true);
-document.addEventListener("pointerdown", () => {
+document.addEventListener("pointerdown", event => {
   lastUiInteractionAt = Date.now();
+  const node = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
+  if (node?.closest(".rail [data-view], .rail .nav-group-title, .rail .brand")) {
+    stopFinanceHeavyAggregates();
+  }
 }, true);
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) {
