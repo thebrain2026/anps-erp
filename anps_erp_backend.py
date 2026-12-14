@@ -3348,6 +3348,22 @@ def hydrate_collected_payments_from_fee_tables(conn, state):
     if not receipt_rows:
         return state
     deleted_receipts = deleted_payment_receipt_map(state.get("deletedPaymentReceipts") or {})
+    allocation_rows = conn.execute(
+        """
+        SELECT receipt_no, admission_no, fee_head, fee_month, amount, is_fine, raw_json
+        FROM fee_payment_allocations
+        WHERE school_id = ?
+        ORDER BY id
+        """,
+        (school_id_from_state(state),),
+    ).fetchall()
+    allocations_by_receipt = {}
+    for allocation_row in allocation_rows:
+        receipt_key = (
+            str(allocation_row["receipt_no"] or "").strip(),
+            str(allocation_row["admission_no"] or "").strip(),
+        )
+        allocations_by_receipt.setdefault(receipt_key, []).append(allocation_row)
     hydrated = {}
     for row in receipt_rows:
         receipt_no = str(row["receipt_no"] or "").strip()
@@ -3363,15 +3379,7 @@ def hydrate_collected_payments_from_fee_tables(conn, state):
         session = str(raw_payment.get("session") or state.get("activeSession") or "2026-27")
         if is_deleted_payment_receipt(deleted_receipts, session, admission_no, receipt_no):
             continue
-        allocation_rows = conn.execute(
-            """
-            SELECT fee_head, fee_month, amount, is_fine, raw_json
-            FROM fee_payment_allocations
-            WHERE school_id = ? AND receipt_no = ? AND admission_no = ?
-            ORDER BY id
-            """,
-            (school_id_from_state(state), receipt_no, admission_no),
-        ).fetchall()
+        allocation_rows = allocations_by_receipt.get((receipt_no, admission_no), [])
         allocations = []
         for allocation_row in allocation_rows:
             try:
@@ -6412,11 +6420,15 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def end_headers(self):
-        request_path = urlparse(self.path).path
-        if request_path in ("", "/", "/index.html", "/clear-erp-state.html", "/school-service-worker.js") or request_path.endswith((".html", ".js", ".css")):
-            self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, max-age=0")
-            self.send_header("Pragma", "no-cache")
-            self.send_header("Expires", "0")
+        parsed = urlparse(self.path)
+        request_path = parsed.path
+        versioned_asset = request_path.endswith((".js", ".css")) and "v=" in (parsed.query or "")
+        if versioned_asset:
+            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
+        elif request_path.endswith((".png", ".jpg", ".jpeg", ".webp", ".svg", ".ico", ".gif", ".woff", ".woff2")):
+            self.send_header("Cache-Control", "public, max-age=86400")
+        elif request_path in ("", "/", "/index.html", "/clear-erp-state.html", "/school-service-worker.js") or request_path.endswith((".html", ".js", ".css")):
+            self.send_header("Cache-Control", "public, max-age=60, stale-while-revalidate=86400")
         origin = self.headers.get("Origin", "")
         if origin and origin_allowed(origin):
             self.send_header("Access-Control-Allow-Origin", origin)
@@ -6586,7 +6598,7 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
             return self.json_response({
                 "state": record["state"] if record else None,
                 "updated_at": record["updated_at"] if record else None,
-            })
+            }, compress=True)
         if path == "/api/students":
             if not self.authorized():
                 return

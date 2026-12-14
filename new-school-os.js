@@ -2252,11 +2252,12 @@ function showToast(message, tone = "default", duration = 2400) {
 
 function ensureLoginOverlay() {
   let overlay = document.getElementById("loginOverlay");
-  if (overlay) return overlay;
-  overlay = document.createElement("div");
-  overlay.id = "loginOverlay";
-  overlay.className = "login-overlay hidden";
-  overlay.innerHTML = `
+  if (overlay?.dataset.bound === "1") return overlay;
+  if (!overlay) {
+    overlay = document.createElement("div");
+    overlay.id = "loginOverlay";
+    overlay.className = "login-overlay hidden";
+    overlay.innerHTML = `
     <form id="loginOverlayForm" class="login-panel">
       <div class="login-brand">
         <img src="./assets/anps-logo.png" alt="Alfred Nobel Public School" />
@@ -2279,7 +2280,8 @@ function ensureLoginOverlay() {
       <button type="submit">Login</button>
     </form>
   `;
-  document.body.appendChild(overlay);
+    document.body.appendChild(overlay);
+  }
   const passwordInput = overlay.querySelector("input[name='password']");
   const passwordToggle = overlay.querySelector(".login-password-toggle");
   passwordToggle?.addEventListener("click", () => {
@@ -2329,6 +2331,7 @@ function ensureLoginOverlay() {
       error.textContent = "Login failed. Please try again.";
     }
   });
+  overlay.dataset.bound = "1";
   return overlay;
 }
 
@@ -19986,29 +19989,42 @@ document.getElementById("studentAbsenceClear")?.addEventListener("click", () => 
   renderStudentAbsence();
 });
 
-loadAppState();
-if (migrateAllStudentSessionEnrollments()) saveAppState();
-refreshBankAccountSelectors();
-applyProductionCleanSeedOnce();
-setNextReceiptNo();
-const initialHashView = String(window.location.hash || "").replace(/^#/, "").trim();
-if (initialHashView === "smartBusTracking") {
-  window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#dashboard`);
-  setView("dashboard", {skipHistory: true});
-} else if (!openViewFromHash()) {
-  renderDashboardOnly();
-  setTimeout(() => openViewFromHash(), 250);
+function bootSchoolOs() {
+  loadAppState();
+  if (migrateAllStudentSessionEnrollments()) saveAppState();
+  refreshBankAccountSelectors();
+  applyProductionCleanSeedOnce();
+  setNextReceiptNo();
+  const initialHashView = String(window.location.hash || "").replace(/^#/, "").trim();
+  if (initialHashView === "smartBusTracking") {
+    window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}#dashboard`);
+    setView("dashboard", {skipHistory: true});
+  } else if (!openViewFromHash()) {
+    renderDashboardOnly();
+    setTimeout(() => openViewFromHash(), 250);
+  }
+  if (complaintRegisterForm) complaintRegisterForm.elements.date.value = toDateInputValue(new Date());
+  if (teacherComplaintForm) teacherComplaintForm.elements.date.value = toDateInputValue(new Date());
+  renderStaffTeachingSubjectField();
+  renderStaffBiometricDevice();
+  setNextStaffId();
+  renderStaffPhotoPreview();
+  renderAdmissionVillageTownOptions();
+  renderAdmissionSectionOptions();
+  renderFeeMasterClassOptions();
+  setTopbarNetworkStatus();
+  if (localStorage.getItem(BACKEND_TOKEN_KEY)) {
+    initializeBackendSync();
+  } else {
+    showLoginOverlay();
+  }
+  if (localStorage.getItem(BACKEND_LOGGED_OUT_KEY) === "1") showLoginOverlay();
 }
-if (complaintRegisterForm) complaintRegisterForm.elements.date.value = toDateInputValue(new Date());
-if (teacherComplaintForm) teacherComplaintForm.elements.date.value = toDateInputValue(new Date());
-renderStaffTeachingSubjectField();
-renderStaffBiometricDevice();
-setNextStaffId();
-renderStaffPhotoPreview();
-renderAdmissionVillageTownOptions();
-renderAdmissionSectionOptions();
-renderFeeMasterClassOptions();
-setTopbarNetworkStatus();
+
+if (!localStorage.getItem(BACKEND_TOKEN_KEY) || localStorage.getItem(BACKEND_LOGGED_OUT_KEY) === "1") {
+  showLoginOverlay();
+}
+setTimeout(bootSchoolOs, 0);
 window.addEventListener("hashchange", () => {
   openViewFromHash();
 });
@@ -20016,11 +20032,6 @@ window.addEventListener("load", () => {
   openViewFromHash();
 });
 document.addEventListener("submit", blockOfflineWriteAction, true);
-if (localStorage.getItem(BACKEND_TOKEN_KEY)) {
-  initializeBackendSync();
-} else {
-  showLoginOverlay();
-}
 document.addEventListener("visibilitychange", () => {
   requestImmediateBackendPull();
 });
@@ -20031,4 +20042,3 @@ window.addEventListener("online", () => {
   initializeBackendSync();
 });
 window.addEventListener("offline", () => setTopbarNetworkStatus("offline"));
-if (localStorage.getItem(BACKEND_LOGGED_OUT_KEY) === "1") showLoginOverlay();

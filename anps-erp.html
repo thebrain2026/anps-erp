@@ -14,9 +14,37 @@
       location.replace("http://127.0.0.1:4174/anps-erp.html#dashboard");
     }
   </script>
-  <link rel="stylesheet" href="./new-school-os.css?v=20261211-student-info-totals" />
+  <link rel="stylesheet" href="./new-school-os.css?v=20261214-fast-open" />
 </head>
 <body>
+  <div id="loginOverlay" class="login-overlay">
+    <form id="loginOverlayForm" class="login-panel">
+      <div class="login-brand">
+        <img src="./assets/anps-logo.png" alt="Alfred Nobel Public School" />
+        <span>Alfred Nobel Public School</span>
+      </div>
+      <h2>ERP Login</h2>
+      <label>
+        <span>Login ID</span>
+        <input name="username" type="text" autocomplete="username" required />
+      </label>
+      <label>
+        <span>Password</span>
+        <span class="login-password-wrap">
+          <input name="password" type="password" autocomplete="current-password" required />
+          <button class="login-password-toggle" type="button" aria-label="Show password" title="Show password">👁</button>
+        </span>
+      </label>
+      <p id="loginOverlayError" class="login-error"></p>
+      <button class="login-forgot-link" type="button">Forgot password?</button>
+      <button type="submit">Login</button>
+    </form>
+  </div>
+  <script>
+    if (localStorage.getItem("school_api_token")) {
+      document.getElementById("loginOverlay").classList.add("hidden");
+    }
+  </script>
   <div class="shell">
     <aside class="rail" aria-label="Main navigation">
       <a class="brand" href="#dashboard" aria-label="Nobel School OS home">
@@ -4256,6 +4284,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./new-school-os.js?v=20261213-teacher-rating"></script>
+  <script src="./new-school-os.js?v=20261214-fast-open"></script>
 </body>
 </html>
