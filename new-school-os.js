@@ -2656,6 +2656,7 @@ function setView(viewName, options = {}) {
     return;
   }
   stopFinanceHeavyAggregates();
+  stopDueFeesSearchRender();
   const currentView = document.querySelector(".view.active")?.id || "";
   if (!options.skipHistory && currentView && currentView !== viewName) {
     viewHistoryStack.push(currentView);
@@ -9782,74 +9783,67 @@ function renderDueFeesFilterOptions() {
   };
 }
 
-function getDueFeesSearchRows(selectedMonth = "") {
-  const query = document.getElementById("dueFeesStudentSearch")?.value || "";
-  const selectedClass = String(document.getElementById("dueFeesClassFilter")?.value || "").trim();
-  const selectedSection = String(document.getElementById("dueFeesSectionFilter")?.value || "").trim();
-  const selectedStatus = String(document.getElementById("dueFeesStatusFilter")?.value || "").trim();
-  return getActiveStudents().filter(student => {
-    const {klass, section} = splitStudentClassSection(student.klass || "");
-    if (selectedClass && klass !== selectedClass) return false;
-    if (selectedSection && section !== selectedSection) return false;
-    return dueFeesStudentMatchesSearch(student, query);
-  }).flatMap(student => {
-    if (selectedMonth) {
-      return getLedgerRows(student)
-        .filter(row => row.due > 0)
-        .map(row => {
-          if (!Array.isArray(row.months) || !row.months.length) return {student, row};
-          const details = getSearchDueMonthDetails(student, row, selectedMonth);
-          const due = details.reduce((sum, item) => sum + item.total, 0);
-          const fine = details.reduce((sum, item) => sum + item.fine, 0);
-          const periodMonths = details.map(item => item.month);
-          return details.length ? {student, row: {...row, period: formatMonthPeriod(periodMonths), due, fine, details}} : null;
-        })
-        .filter(item => {
-          if (!item || !selectedStatus) return true;
-          return selectedStatus === "fine" ? Number(item.row.fine || 0) > 0 : Number(item.row.fine || 0) <= 0;
-        })
-        .filter(Boolean);
+let dueFeesRenderTimer = null;
+let dueFeesRenderToken = 0;
+let dueFeesSearchInputTimer = null;
+const DUE_FEES_SLICE_MS = 8;
+
+function stopDueFeesSearchRender() {
+  dueFeesRenderToken += 1;
+  clearTimeout(dueFeesRenderTimer);
+  dueFeesRenderTimer = null;
+  endDueFeeScanCache();
+}
+
+function queueDueFeesSlice(token, run) {
+  if (token !== dueFeesRenderToken) return;
+  dueFeesRenderTimer = setTimeout(() => {
+    if (token !== dueFeesRenderToken) return;
+    try {
+      run();
+    } catch (error) {
+      console.warn("Due fees search paused so the page could keep moving.", error);
+      if (token === dueFeesRenderToken) stopDueFeesSearchRender();
     }
-    return getLedgerRows(student)
-      .filter(row => row.due > 0)
-      .filter(row => {
-        if (!selectedStatus) return true;
-        return selectedStatus === "fine" ? Number(row.fine || 0) > 0 : Number(row.fine || 0) <= 0;
-      })
-      .map(row => ({student, row}));
-  });
+  }, 0);
 }
 
-function renderDueFeesMonthOptions() {
-  const select = document.getElementById("dueFeesMonthFilter");
-  if (!select) return "";
-  const previousMonth = select.value;
-  const dueMonths = new Set();
-  getActiveStudents().forEach(student => {
-    getLedgerRows(student).forEach(row => {
-      if (!Array.isArray(row.months) || !row.months.length || row.due <= 0) return;
-      ACADEMIC_MONTHS.forEach(month => {
-        if (getSearchDueMonthItem(student, row, month)) dueMonths.add(month);
-      });
-    });
-  });
-  const availableMonths = ACADEMIC_MONTHS.filter(month => dueMonths.has(month));
-  select.innerHTML = `<option value="">All Months</option>${availableMonths.map(month => `<option>${month}</option>`).join("")}`;
-  select.value = availableMonths.includes(previousMonth) ? previousMonth : "";
-  return select.value;
+function dueFeesStudentIsVisible(student, selectedClass, selectedSection, query) {
+  const {klass, section} = splitStudentClassSection(student.klass || "");
+  if (selectedClass && klass !== selectedClass) return false;
+  if (selectedSection && section !== selectedSection) return false;
+  return dueFeesStudentMatchesSearch(student, query);
 }
 
-function renderDueFeesSearch() {
-  renderDueFeesFilterOptions();
-  const selectedMonth = renderDueFeesMonthOptions();
-  const rows = getDueFeesSearchRows(selectedMonth);
+function dueFeesRowsFromLedger(student, ledgerRows, selectedMonth, selectedStatus) {
+  const dueRows = ledgerRows.filter(row => row.due > 0);
+  if (selectedMonth) {
+    return dueRows.map(row => {
+      if (!Array.isArray(row.months) || !row.months.length) return {student, row};
+      const details = getSearchDueMonthDetails(student, row, selectedMonth);
+      const due = details.reduce((sum, item) => sum + item.total, 0);
+      const fine = details.reduce((sum, item) => sum + item.fine, 0);
+      const periodMonths = details.map(item => item.month);
+      return details.length ? {student, row: {...row, period: formatMonthPeriod(periodMonths), due, fine, details}} : null;
+    }).filter(item => {
+      if (!item || !selectedStatus) return true;
+      return selectedStatus === "fine" ? Number(item.row.fine || 0) > 0 : Number(item.row.fine || 0) <= 0;
+    }).filter(Boolean);
+  }
+  return dueRows.filter(row => {
+    if (!selectedStatus) return true;
+    return selectedStatus === "fine" ? Number(row.fine || 0) > 0 : Number(row.fine || 0) <= 0;
+  }).map(row => ({student, row}));
+}
+
+function paintDueFeesSearchTable(rows, selectedMonth) {
   const dueStudentCount = new Set(rows.map(({student}) => student.admissionNo || student.name || "")).size;
   const countChip = document.getElementById("dueFeesStudentCount");
-  if (countChip) {
-    countChip.textContent = `Due Students: ${dueStudentCount}`;
-  }
+  if (countChip) countChip.textContent = `Due Students: ${dueStudentCount}`;
   const dueStudentGroups = new Map();
-  document.getElementById("dueFeesSearchRows").innerHTML = rows.map(({student, row}) => {
+  const rowsEl = document.getElementById("dueFeesSearchRows");
+  if (!rowsEl) return;
+  rowsEl.innerHTML = rows.map(({student, row}) => {
     const studentKey = student.admissionNo || student.name || "";
     const isNewStudentGroup = !dueStudentGroups.has(studentKey);
     if (isNewStudentGroup) dueStudentGroups.set(studentKey, dueStudentGroups.size);
@@ -9875,6 +9869,68 @@ function renderDueFeesSearch() {
     </tr>
   `;
   }).join("") || `<tr><td colspan="7">No due fees found. Paid fee heads will not show here.</td></tr>`;
+}
+
+function renderDueFeesSearch() {
+  if ((document.querySelector(".view.active")?.id || "") !== "dueFeesSearch") return;
+  stopDueFeesSearchRender();
+  const token = dueFeesRenderToken;
+  renderDueFeesFilterOptions();
+  const countChip = document.getElementById("dueFeesStudentCount");
+  if (countChip) countChip.textContent = "Due Students: …";
+  const rowsEl = document.getElementById("dueFeesSearchRows");
+  if (rowsEl) rowsEl.innerHTML = `<tr><td colspan="7">Loading dues…</td></tr>`;
+  const previousMonth = document.getElementById("dueFeesMonthFilter")?.value || "";
+  const selectedClass = String(document.getElementById("dueFeesClassFilter")?.value || "").trim();
+  const selectedSection = String(document.getElementById("dueFeesSectionFilter")?.value || "").trim();
+  const selectedStatus = String(document.getElementById("dueFeesStatusFilter")?.value || "").trim();
+  const query = document.getElementById("dueFeesStudentSearch")?.value || "";
+  const students = getActiveStudents();
+  const dueMonths = new Set();
+  const monthRows = [];
+  const allRows = [];
+  let index = 0;
+  beginDueFeeScanCache();
+  const finish = () => {
+    if (token !== dueFeesRenderToken) return;
+    const availableMonths = ACADEMIC_MONTHS.filter(month => dueMonths.has(month));
+    const select = document.getElementById("dueFeesMonthFilter");
+    const selectedMonth = availableMonths.includes(previousMonth) ? previousMonth : "";
+    if (select) {
+      select.innerHTML = `<option value="">All Months</option>${availableMonths.map(month => `<option>${month}</option>`).join("")}`;
+      select.value = selectedMonth;
+    }
+    paintDueFeesSearchTable(selectedMonth ? monthRows : allRows, selectedMonth);
+    endDueFeeScanCache();
+  };
+  const step = () => {
+    if (token !== dueFeesRenderToken) return;
+    if ((document.querySelector(".view.active")?.id || "") !== "dueFeesSearch") {
+      endDueFeeScanCache();
+      return;
+    }
+    const started = performance.now();
+    while (index < students.length && performance.now() - started < DUE_FEES_SLICE_MS) {
+      const student = students[index];
+      index += 1;
+      const ledgerRows = getLedgerRows(student);
+      ledgerRows.forEach(row => {
+        if (!Array.isArray(row.months) || !row.months.length || row.due <= 0) return;
+        ACADEMIC_MONTHS.forEach(month => {
+          if (getSearchDueMonthItem(student, row, month)) dueMonths.add(month);
+        });
+      });
+      if (!dueFeesStudentIsVisible(student, selectedClass, selectedSection, query)) continue;
+      allRows.push(...dueFeesRowsFromLedger(student, ledgerRows, "", selectedStatus));
+      if (previousMonth) monthRows.push(...dueFeesRowsFromLedger(student, ledgerRows, previousMonth, selectedStatus));
+    }
+    if (index < students.length) {
+      queueDueFeesSlice(token, step);
+      return;
+    }
+    finish();
+  };
+  queueDueFeesSlice(token, step);
 }
 
 function renderSessions() {
@@ -10710,7 +10766,29 @@ function collapseCollectedPaymentKeys(collected = collectedPayments, studentList
   return collected;
 }
 
+let dueFeeScanCache = null;
+
+function dueFeeScanAdmissionKey(admissionNo) {
+  return normalizeAdmissionNo(admissionNo) || String(admissionNo || "").trim();
+}
+
+function beginDueFeeScanCache() {
+  dueFeeScanCache = {
+    sessionPayments: new Map(),
+    tuitionMonths: new Map(),
+    transportMonths: new Map(),
+    allocationTotals: new Map(),
+    exactMonth: new Map()
+  };
+}
+
+function endDueFeeScanCache() {
+  dueFeeScanCache = null;
+}
+
 function getSessionPayments(admissionNo) {
+  const cacheKey = dueFeeScanCache ? dueFeeScanAdmissionKey(admissionNo) : "";
+  if (dueFeeScanCache?.sessionPayments.has(cacheKey)) return dueFeeScanCache.sessionPayments.get(cacheKey);
   if (!collectedPayments[activeSession]) collectedPayments[activeSession] = {};
   const sessionPayments = collectedPayments[activeSession];
   const canonicalKey = preferredCollectedPaymentKey(admissionNo, sessionPayments);
@@ -10733,21 +10811,29 @@ function getSessionPayments(admissionNo) {
     });
     delete sessionPayments[key];
   });
-  return sessionPayments[canonicalKey];
+  const payments = sessionPayments[canonicalKey];
+  if (dueFeeScanCache) dueFeeScanCache.sessionPayments.set(cacheKey, payments);
+  return payments;
 }
 
 function getPaymentAllocationTotals(admissionNo) {
-  return getSessionPayments(admissionNo).reduce((totals, payment) => {
+  const cacheKey = dueFeeScanCache ? dueFeeScanAdmissionKey(admissionNo) : "";
+  if (dueFeeScanCache?.allocationTotals.has(cacheKey)) return dueFeeScanCache.allocationTotals.get(cacheKey);
+  const totals = getSessionPayments(admissionNo).reduce((totals, payment) => {
     getPaymentAllocationsWithFallback(payment).forEach(allocation => {
       const head = normalizePaymentFeeHead(allocation.head);
       totals[head] = (totals[head] || 0) + Number(allocation.amount || 0);
     });
     return totals;
   }, {});
+  if (dueFeeScanCache) dueFeeScanCache.allocationTotals.set(cacheKey, totals);
+  return totals;
 }
 
 function getTuitionMonthPayments(admissionNo) {
-  return getSessionPayments(admissionNo).reduce((months, payment) => {
+  const cacheKey = dueFeeScanCache ? dueFeeScanAdmissionKey(admissionNo) : "";
+  if (dueFeeScanCache?.tuitionMonths.has(cacheKey)) return dueFeeScanCache.tuitionMonths.get(cacheKey);
+  const months = getSessionPayments(admissionNo).reduce((months, payment) => {
     getPaymentAllocationsWithFallback(payment).forEach(allocation => {
       const month = normalizePaymentMonth(allocation.month);
       if (!month) return;
@@ -10758,15 +10844,21 @@ function getTuitionMonthPayments(admissionNo) {
     });
     return months;
   }, {});
+  if (dueFeeScanCache) dueFeeScanCache.tuitionMonths.set(cacheKey, months);
+  return months;
 }
 
 function getExactMonthFeePaidAmount(student, row, month) {
   if (!student || !row || !month) return 0;
-  return getSessionPayments(student.admissionNo).reduce((sum, payment) => {
+  const cacheKey = dueFeeScanCache ? `${dueFeeScanAdmissionKey(student.admissionNo)}|${row.name}|${month}` : "";
+  if (dueFeeScanCache?.exactMonth.has(cacheKey)) return dueFeeScanCache.exactMonth.get(cacheKey);
+  const amount = getSessionPayments(student.admissionNo).reduce((sum, payment) => {
     return sum + getPaymentAllocationsWithFallback(payment)
       .filter(allocation => allocationMatchesHead(allocation, row.name) && allocationMatchesMonth(allocation, month) && !/fine/i.test(normalizePaymentFeeHead(allocation.head)))
       .reduce((allocationSum, allocation) => allocationSum + Number(allocation.amount || 0), 0);
   }, 0);
+  if (dueFeeScanCache) dueFeeScanCache.exactMonth.set(cacheKey, amount);
+  return amount;
 }
 
 function getMonthlyFeePaidAmount(student, row, month) {
@@ -10839,7 +10931,9 @@ function setTransportMonthExtra(student, month = "", amount = 0) {
 }
 
 function getTransportMonthPayments(admissionNo) {
-  return getSessionPayments(admissionNo).reduce((months, payment) => {
+  const cacheKey = dueFeeScanCache ? dueFeeScanAdmissionKey(admissionNo) : "";
+  if (dueFeeScanCache?.transportMonths.has(cacheKey)) return dueFeeScanCache.transportMonths.get(cacheKey);
+  const months = getSessionPayments(admissionNo).reduce((months, payment) => {
     getPaymentAllocationsWithFallback(payment).forEach(allocation => {
       const month = normalizePaymentMonth(allocation.month);
       if (!month) return;
@@ -10850,6 +10944,8 @@ function getTransportMonthPayments(admissionNo) {
     });
     return months;
   }, {});
+  if (dueFeeScanCache) dueFeeScanCache.transportMonths.set(cacheKey, months);
+  return months;
 }
 
 function getTransportMonthPaidInfo(student, row, month) {
@@ -16597,7 +16693,10 @@ document.getElementById("dueFeesMonthFilter").addEventListener("change", renderD
 document.getElementById("dueFeesClassFilter")?.addEventListener("change", renderDueFeesSearch);
 document.getElementById("dueFeesSectionFilter")?.addEventListener("change", renderDueFeesSearch);
 document.getElementById("dueFeesStatusFilter")?.addEventListener("change", renderDueFeesSearch);
-document.getElementById("dueFeesStudentSearch")?.addEventListener("input", renderDueFeesSearch);
+document.getElementById("dueFeesStudentSearch")?.addEventListener("input", () => {
+  clearTimeout(dueFeesSearchInputTimer);
+  dueFeesSearchInputTimer = setTimeout(renderDueFeesSearch, 180);
+});
 
 admissionForm.elements.klass.addEventListener("change", event => {
   if (applyFeeMasterToAdmissionForm(event.target.value)) {
@@ -20213,6 +20312,7 @@ document.addEventListener("pointerdown", event => {
   const node = event.target?.nodeType === 1 ? event.target : event.target?.parentElement;
   if (node?.closest(".rail [data-view], .rail .nav-group-title, .rail .brand")) {
     stopFinanceHeavyAggregates();
+    stopDueFeesSearchRender();
   }
 }, true);
 document.addEventListener("visibilitychange", () => {
