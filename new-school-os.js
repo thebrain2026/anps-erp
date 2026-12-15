@@ -167,6 +167,7 @@ const BACKEND_TOKEN_KEY = "school_api_token";
 const BACKEND_USER_KEY = "school_api_user";
 const BACKEND_LOGGED_OUT_KEY = "school_api_logged_out";
 const BACKEND_PENDING_STATE_KEY = "school_api_pending_state";
+const BACKEND_UPDATED_AT_KEY = "school_api_updated_at";
 const IS_PRODUCTION_RENDER = location.hostname.endsWith("onrender.com");
 const BACKEND_API_BASE = (
   document.querySelector('meta[name="school-api-base"]')?.content ||
@@ -186,7 +187,7 @@ let backendPullInFlight = false;
 let backendReconnectTimer = null;
 let backendSyncReady = false;
 let backendHydrating = false;
-let backendLastUpdatedAt = "";
+let backendLastUpdatedAt = localStorage.getItem(BACKEND_UPDATED_AT_KEY) || "";
 let backendLastLocalSaveAt = 0;
 let backendSaveRetryCount = 0;
 let transportBackendSavePending = false;
@@ -1562,7 +1563,7 @@ async function putBackendState(snapshot, allowMergeRetry = true) {
     if (response.status === 409 && allowMergeRetry) {
       const conflict = await response.json().catch(() => ({}));
       attemptSnapshot = mergeStateSnapshots(conflict?.state || {}, attemptSnapshot);
-      backendLastUpdatedAt = conflict?.updated_at || backendLastUpdatedAt;
+      rememberBackendUpdatedAt(conflict?.updated_at || backendLastUpdatedAt);
       if (canApplyBackendSaveResult()) {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(attemptSnapshot));
         applySavedState(attemptSnapshot);
@@ -1571,7 +1572,7 @@ async function putBackendState(snapshot, allowMergeRetry = true) {
     }
     if (!response.ok) throw new Error(`Backend save failed ${response.status}`);
     const result = await response.json().catch(() => ({}));
-    if (result?.updated_at) backendLastUpdatedAt = result.updated_at;
+    rememberBackendUpdatedAt(result?.updated_at);
     if (result?.state && typeof result.state === "object" && canApplyBackendSaveResult()) {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(result.state));
       applySavedState(result.state);
@@ -1605,7 +1606,7 @@ async function flushPendingBackendSnapshot() {
     return false;
   }
   const result = await putBackendState(pendingSnapshot);
-  backendLastUpdatedAt = result?.updated_at || backendLastUpdatedAt;
+  rememberBackendUpdatedAt(result?.updated_at || backendLastUpdatedAt);
   localStorage.removeItem(BACKEND_PENDING_STATE_KEY);
   return true;
 }
@@ -1719,7 +1720,7 @@ async function processBackendSaveQueue() {
     const result = await putBackendState(snapshot);
     markBackendOnline();
     backendSaveRetryCount = 0;
-    if (result?.updated_at) backendLastUpdatedAt = result.updated_at;
+    rememberBackendUpdatedAt(result?.updated_at);
     backendLastLocalSaveAt = Date.now();
     if (!backendQueuedSnapshot) localStorage.removeItem(BACKEND_PENDING_STATE_KEY);
     finishTransportBackendSave("saved", `Backend saved at ${new Date().toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", second: "2-digit"})}.`);
@@ -2483,6 +2484,17 @@ function setTopbarNetworkStatus(status = navigator.onLine ? "checking" : "offlin
   node.title = visibleStatus === "online"
     ? "Software is online and connected to server."
     : "Software is offline or server connection is unavailable.";
+}
+
+function rememberBackendUpdatedAt(value) {
+  const next = String(value || "").trim();
+  if (!next) return;
+  backendLastUpdatedAt = next;
+  try {
+    localStorage.setItem(BACKEND_UPDATED_AT_KEY, next);
+  } catch (error) {
+    console.warn("Could not remember the server time.", error);
+  }
 }
 
 function markBackendOnline() {
@@ -9377,7 +9389,7 @@ async function clearStaffAttendanceRecords(scope = "all") {
     if (!response.ok || !result.ok) throw new Error(result.error || `Clear failed ${response.status}`);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(result.state || getAppStateSnapshot()));
     applySavedState(result.state || {});
-    backendLastUpdatedAt = result.updated_at || backendLastUpdatedAt;
+    rememberBackendUpdatedAt(result.updated_at || backendLastUpdatedAt);
     renderStaffAttendance();
     updateTopbarSystemStatus();
     showToast(`${Number(result.removed || 0).toLocaleString("en-IN")} staff attendance record deleted.`);
@@ -15794,7 +15806,7 @@ async function pullBackendStateIfChanged(showMessage = false) {
     const localSnapshot = getAppStateSnapshot();
     const mergedState = mergeSetupSafeState(backendState, localSnapshot);
     backendHydrating = true;
-    backendLastUpdatedAt = payload?.updated_at || serverUpdatedAt || backendLastUpdatedAt;
+    rememberBackendUpdatedAt(payload?.updated_at || serverUpdatedAt || backendLastUpdatedAt);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(mergedState));
     applySavedState(mergedState);
     const restoredStaff = await hydrateStaffFromBackendModule();
@@ -15829,19 +15841,33 @@ async function initializeBackendSync() {
     setTopbarNetworkStatus(navigator.onLine ? "checking" : "offline");
     const healthResponse = await backendFetch("/api/health", {cache: "no-store"});
     if (!healthResponse.ok) throw new Error(`Backend health failed ${healthResponse.status}`);
+    const health = await healthResponse.json().catch(() => ({}));
+    if (typeof health?.fee_append_api === "boolean") feeAppendApiEnabledCache = health.fee_append_api;
     markBackendOnline();
     backendSyncReady = true;
     const hasToken = await ensureBackendToken();
     if (!hasToken) return;
-    const flushedPending = await flushPendingBackendSnapshot();
+    const serverUpdatedAt = String(health?.updated_at || "").trim();
+    const schoolAlreadyOpen = students.length > 0;
+    const pendingLocal = Boolean(localStorage.getItem(BACKEND_PENDING_STATE_KEY));
+    const sameServerCopy = !pendingLocal && Boolean(serverUpdatedAt) && serverUpdatedAt === String(backendLastUpdatedAt || "").trim();
+    if (schoolAlreadyOpen) showToast("Backend database connected.");
+    if (sameServerCopy && schoolAlreadyOpen) {
+      startBackendAutoSync();
+      return;
+    }
+    const flushedPending = pendingLocal ? await flushPendingBackendSnapshot() : false;
     const stateResponse = await backendFetch(`/api/state?v=${Date.now()}`, {
       cache: "no-store",
       headers: backendHeaders()
     });
-    if (!stateResponse.ok) return;
+    if (!stateResponse.ok) {
+      startBackendAutoSync();
+      return;
+    }
     const payload = await stateResponse.json();
     const backendState = payload?.state || {};
-    backendLastUpdatedAt = payload?.updated_at || "";
+    rememberBackendUpdatedAt(payload?.updated_at || serverUpdatedAt);
     if (!flushedPending && backendState && Object.keys(backendState).length) {
       rememberServerCollectedPayments(backendState.collectedPayments || {});
       const localSnapshot = getAppStateSnapshot();
@@ -15853,7 +15879,7 @@ async function initializeBackendSync() {
       refreshAllAfterSecurityClean();
       backendHydrating = false;
       if (restoredStaff) queueBackendSave(getAppStateSnapshot());
-      showToast("Backend database connected.");
+      if (!schoolAlreadyOpen) showToast("Backend database connected.");
     } else if (!backendState || !Object.keys(backendState).length) {
       queueBackendSave(getAppStateSnapshot());
     }
@@ -18861,7 +18887,7 @@ async function persistOfficeFeePaymentToServer(student, payment, {replaceReceipt
   if (!response.ok || !result?.ok) {
     throw new Error(result?.error || `Fee append failed (${response.status})`);
   }
-  if (result.updated_at) backendLastUpdatedAt = result.updated_at;
+  rememberBackendUpdatedAt(result.updated_at);
   if (result.payment?.receipt) payment.receipt = result.payment.receipt;
   if (result.payment?.id) payment.id = result.payment.id;
   try {
