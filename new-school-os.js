@@ -10020,6 +10020,8 @@ function renderFinanceSessionShell() {
 
 let financeHeavyRenderTimer = null;
 let financeHeavyRenderToken = 0;
+let dashboardDueRenderTimer = null;
+let dashboardDueCacheToken = 0;
 let financeFeeBookRenderTimer = null;
 let financeHeavyNoteRestore = "";
 let financeHeavyFollowUpRestore = "";
@@ -10049,10 +10051,30 @@ function restoreFinanceHeavyNotesIfPending() {
   }
 }
 
+function openDashboardDueScanCache(token) {
+  if (dashboardDueCacheToken === token) return;
+  if (dashboardDueCacheToken) {
+    dashboardDueCacheToken = 0;
+    endDueFeeScanCache();
+  }
+  beginDueFeeScanCache();
+  dashboardDueCacheToken = token;
+}
+
+function closeDashboardDueScanCache(token) {
+  if (!token || dashboardDueCacheToken !== token) return;
+  dashboardDueCacheToken = 0;
+  endDueFeeScanCache();
+}
+
 function stopFinanceHeavyAggregates() {
+  const previousToken = financeHeavyRenderToken;
   financeHeavyRenderToken += 1;
   clearTimeout(financeHeavyRenderTimer);
   financeHeavyRenderTimer = null;
+  clearTimeout(dashboardDueRenderTimer);
+  dashboardDueRenderTimer = null;
+  closeDashboardDueScanCache(previousToken);
   restoreFinanceHeavyNotesIfPending();
 }
 
@@ -10065,6 +10087,22 @@ function queueFinanceHeavySlice(token, run) {
     } catch (error) {
       console.warn("Collection update paused so the page could keep moving.", error);
       if (token === financeHeavyRenderToken) stopFinanceHeavyAggregates();
+    }
+  }, 0);
+}
+
+function queueDashboardDueSlice(token, run) {
+  if (token !== financeHeavyRenderToken) return;
+  dashboardDueRenderTimer = setTimeout(() => {
+    if (token !== financeHeavyRenderToken) {
+      closeDashboardDueScanCache(token);
+      return;
+    }
+    try {
+      run();
+    } catch (error) {
+      console.warn("Due Students card paused so the page could keep moving.", error);
+      closeDashboardDueScanCache(token);
     }
   }, 0);
 }
@@ -10166,24 +10204,6 @@ function runFinanceHeavyAggregates(token, includeTables = false) {
       return;
     }
     paintDashboardFollowUps(rankDashboardDueFollowUps(followUps));
-    index = 0;
-    const buckets = createDashboardDueStudentBuckets();
-    const today = new Date();
-    queueFinanceHeavySlice(token, () => stepDueStudents(buckets, today));
-  };
-
-  const stepDueStudents = (buckets, today) => {
-    if (token !== financeHeavyRenderToken) return;
-    const started = performance.now();
-    while (index < students.length && performance.now() - started < FINANCE_HEAVY_SLICE_MS) {
-      addDashboardDueStudent(buckets, students[index], today);
-      index += 1;
-    }
-    if (index < students.length) {
-      queueFinanceHeavySlice(token, () => stepDueStudents(buckets, today));
-      return;
-    }
-    paintDashboardDueStudents(finalizeDashboardDueStudents(buckets));
     if (!includeTables) return;
     queueFinanceHeavySlice(token, () => {
       if (token !== financeHeavyRenderToken) return;
@@ -10191,13 +10211,44 @@ function runFinanceHeavyAggregates(token, includeTables = false) {
     });
   };
 
+  const dueBuckets = createDashboardDueStudentBuckets();
+  const dueToday = new Date();
+  let dueIndex = 0;
+  const stepDueStudents = () => {
+    if (token !== financeHeavyRenderToken) {
+      closeDashboardDueScanCache(token);
+      return;
+    }
+    openDashboardDueScanCache(token);
+    const started = performance.now();
+    while (dueIndex < students.length && performance.now() - started < FINANCE_HEAVY_SLICE_MS) {
+      addDashboardDueStudent(dueBuckets, students[dueIndex], dueToday);
+      dueIndex += 1;
+    }
+    if (dueIndex < students.length) {
+      queueDashboardDueSlice(token, stepDueStudents);
+      return;
+    }
+    if (token !== financeHeavyRenderToken) {
+      closeDashboardDueScanCache(token);
+      return;
+    }
+    paintDashboardDueStudents(finalizeDashboardDueStudents(dueBuckets));
+    closeDashboardDueScanCache(token);
+  };
+
   queueFinanceHeavySlice(token, stepExpected);
+  queueDashboardDueSlice(token, stepDueStudents);
 }
 
 function scheduleFinanceHeavyAggregates(includeTables = false) {
   clearTimeout(financeHeavyRenderTimer);
   financeHeavyRenderTimer = null;
+  clearTimeout(dashboardDueRenderTimer);
+  dashboardDueRenderTimer = null;
+  const previousToken = financeHeavyRenderToken;
   const token = ++financeHeavyRenderToken;
+  closeDashboardDueScanCache(previousToken);
   runFinanceHeavyAggregates(token, includeTables);
 }
 
@@ -10834,12 +10885,15 @@ function collapseCollectedPaymentKeys(collected = collectedPayments, studentList
 }
 
 let dueFeeScanCache = null;
+let dueFeeScanCacheUsers = 0;
 
 function dueFeeScanAdmissionKey(admissionNo) {
   return normalizeAdmissionNo(admissionNo) || String(admissionNo || "").trim();
 }
 
 function beginDueFeeScanCache() {
+  dueFeeScanCacheUsers += 1;
+  if (dueFeeScanCache) return;
   dueFeeScanCache = {
     sessionPayments: new Map(),
     tuitionMonths: new Map(),
@@ -10850,7 +10904,8 @@ function beginDueFeeScanCache() {
 }
 
 function endDueFeeScanCache() {
-  dueFeeScanCache = null;
+  dueFeeScanCacheUsers = Math.max(0, dueFeeScanCacheUsers - 1);
+  if (dueFeeScanCacheUsers === 0) dueFeeScanCache = null;
 }
 
 function getSessionPayments(admissionNo) {
