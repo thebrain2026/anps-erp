@@ -9792,6 +9792,7 @@ function stopDueFeesSearchRender() {
   dueFeesRenderToken += 1;
   clearTimeout(dueFeesRenderTimer);
   dueFeesRenderTimer = null;
+  endDueFeesScrollHold(false);
   endDueFeeScanCache();
 }
 
@@ -9836,6 +9837,68 @@ function dueFeesRowsFromLedger(student, ledgerRows, selectedMonth, selectedStatu
   }).map(row => ({student, row}));
 }
 
+let dueFeesScrollHold = null;
+let dueFeesScrollRestoreId = 0;
+
+function readDueFeesPageScroll() {
+  const root = document.scrollingElement || document.documentElement;
+  return {
+    x: window.scrollX || root.scrollLeft || 0,
+    y: window.scrollY || root.scrollTop || 0
+  };
+}
+
+function restoreDueFeesPageScroll(saved) {
+  if (!saved) return;
+  const id = ++dueFeesScrollRestoreId;
+  const apply = () => {
+    if (id !== dueFeesScrollRestoreId) return;
+    const root = document.scrollingElement || document.documentElement;
+    window.scrollTo(saved.x, saved.y);
+    if (root) {
+      root.scrollLeft = saved.x;
+      root.scrollTop = saved.y;
+    }
+  };
+  apply();
+  requestAnimationFrame(() => {
+    apply();
+    requestAnimationFrame(apply);
+  });
+}
+
+function beginDueFeesScrollHold() {
+  endDueFeesScrollHold(false);
+  const hold = {scroll: readDueFeesPageScroll(), userMoved: false};
+  const markUser = () => {
+    hold.userMoved = true;
+  };
+  const onScroll = () => {
+    if (dueFeesScrollHold !== hold || !hold.userMoved) return;
+    hold.scroll = readDueFeesPageScroll();
+    hold.userMoved = false;
+  };
+  hold.markUser = markUser;
+  hold.onScroll = onScroll;
+  window.addEventListener("wheel", markUser, {capture: true, passive: true});
+  window.addEventListener("touchmove", markUser, {capture: true, passive: true});
+  window.addEventListener("keydown", markUser, true);
+  window.addEventListener("scroll", onScroll, true);
+  dueFeesScrollHold = hold;
+}
+
+function endDueFeesScrollHold(restore) {
+  const hold = dueFeesScrollHold;
+  dueFeesScrollHold = null;
+  dueFeesScrollRestoreId += 1;
+  if (!hold) return;
+  window.removeEventListener("wheel", hold.markUser, true);
+  window.removeEventListener("touchmove", hold.markUser, true);
+  window.removeEventListener("keydown", hold.markUser, true);
+  window.removeEventListener("scroll", hold.onScroll, true);
+  if (restore) restoreDueFeesPageScroll(hold.scroll);
+}
+
 function paintDueFeesSearchTable(rows, selectedMonth) {
   const dueStudentCount = new Set(rows.map(({student}) => student.admissionNo || student.name || "")).size;
   const countChip = document.getElementById("dueFeesStudentCount");
@@ -9875,11 +9938,13 @@ function renderDueFeesSearch() {
   if ((document.querySelector(".view.active")?.id || "") !== "dueFeesSearch") return;
   stopDueFeesSearchRender();
   const token = dueFeesRenderToken;
+  beginDueFeesScrollHold();
   renderDueFeesFilterOptions();
   const countChip = document.getElementById("dueFeesStudentCount");
-  if (countChip) countChip.textContent = "Due Students: …";
   const rowsEl = document.getElementById("dueFeesSearchRows");
-  if (rowsEl) rowsEl.innerHTML = `<tr><td colspan="7">Loading dues…</td></tr>`;
+  const alreadyShowingDues = Boolean(rowsEl?.querySelector("[data-student-fees], [data-open-student-details]"));
+  if (countChip && !alreadyShowingDues) countChip.textContent = "Due Students: …";
+  if (rowsEl && !alreadyShowingDues) rowsEl.innerHTML = `<tr><td colspan="7">Loading dues…</td></tr>`;
   const previousMonth = document.getElementById("dueFeesMonthFilter")?.value || "";
   const selectedClass = String(document.getElementById("dueFeesClassFilter")?.value || "").trim();
   const selectedSection = String(document.getElementById("dueFeesSectionFilter")?.value || "").trim();
@@ -9901,11 +9966,13 @@ function renderDueFeesSearch() {
       select.value = selectedMonth;
     }
     paintDueFeesSearchTable(selectedMonth ? monthRows : allRows, selectedMonth);
+    endDueFeesScrollHold(true);
     endDueFeeScanCache();
   };
   const step = () => {
     if (token !== dueFeesRenderToken) return;
     if ((document.querySelector(".view.active")?.id || "") !== "dueFeesSearch") {
+      endDueFeesScrollHold(false);
       endDueFeeScanCache();
       return;
     }
