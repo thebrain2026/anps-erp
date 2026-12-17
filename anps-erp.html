@@ -14,7 +14,7 @@
       location.replace("http://127.0.0.1:4174/anps-erp.html#dashboard");
     }
   </script>
-  <link rel="stylesheet" href="./new-school-os.css?v=20261214-fast-open" />
+  <link rel="stylesheet" href="./new-school-os.css?v=20261217-school-chat" />
 </head>
 <body>
   <div id="loginOverlay" class="login-overlay">
@@ -68,6 +68,7 @@
           <div class="nav-sub">
             <button data-view="admissionEnquiry" type="button">Admission Enquiry</button>
             <button data-view="complaintRegister" type="button">Complaint Register</button>
+            <button data-view="schoolChat" type="button">School Chat</button>
           </div>
         </div>
         <div class="nav-group" id="studentNavGroup">
@@ -327,6 +328,20 @@
                 <tbody id="dueTable"></tbody>
               </table>
             </div>
+          </section>
+        </div>
+      </section>
+
+      <section class="view" id="schoolChat">
+        <div class="school-chat-shell">
+          <aside class="school-chat-list" id="schoolChatList"></aside>
+          <section class="school-chat-pane">
+            <header class="school-chat-head" id="schoolChatHead"></header>
+            <div class="school-chat-thread" id="schoolChatThread"></div>
+            <form class="school-chat-form" id="schoolChatForm">
+              <textarea name="message" rows="1" placeholder="Write a reply" required></textarea>
+              <button type="submit">Send</button>
+            </form>
           </section>
         </div>
       </section>
@@ -4284,6 +4299,6 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="./new-school-os.js?v=20261216-due-students-card"></script>
+  <script src="./new-school-os.js?v=20261217-school-chat"></script>
 </body>
 </html>

@@ -646,6 +646,124 @@
       margin-top: 12px;
     }
 
+    .wa-chat {
+      display: flex;
+      flex-direction: column;
+      min-height: calc(100vh - 168px);
+      overflow: hidden;
+      border-radius: 18px;
+      background: #efeae2;
+      border: 1px solid rgba(7, 94, 84, .16);
+    }
+
+    .wa-chat-head {
+      display: flex;
+      gap: 10px;
+      align-items: center;
+      padding: 12px 14px;
+      background: #075e54;
+      color: #fff;
+    }
+
+    .wa-chat-head .wa-avatar {
+      display: grid;
+      place-items: center;
+      width: 40px;
+      height: 40px;
+      border-radius: 50%;
+      background: rgba(255,255,255,.18);
+      font-weight: 900;
+    }
+
+    .wa-chat-head strong,
+    .wa-chat-head span {
+      display: block;
+    }
+
+    .wa-chat-head span {
+      opacity: .84;
+      font-size: .78rem;
+    }
+
+    .wa-thread {
+      flex: 1;
+      overflow: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 58vh;
+      padding: 14px 12px;
+    }
+
+    .wa-bubble {
+      max-width: 80%;
+      padding: 8px 10px 5px;
+      border-radius: 10px;
+      background: #fff;
+      color: #111b21;
+      box-shadow: 0 1px 1px rgba(0,0,0,.08);
+    }
+
+    .wa-bubble.mine {
+      align-self: flex-end;
+      background: #d9fdd3;
+      border-top-right-radius: 2px;
+    }
+
+    .wa-bubble.theirs {
+      align-self: flex-start;
+      border-top-left-radius: 2px;
+    }
+
+    .wa-bubble b,
+    .wa-bubble p,
+    .wa-bubble small {
+      display: block;
+    }
+
+    .wa-bubble b {
+      color: #075e54;
+      font-size: .72rem;
+    }
+
+    .wa-bubble p {
+      margin: 2px 0 0;
+      white-space: pre-wrap;
+      line-height: 1.4;
+    }
+
+    .wa-bubble small,
+    .wa-empty {
+      color: #667781;
+      font-size: .72rem;
+    }
+
+    .wa-composer {
+      display: flex;
+      gap: 8px;
+      padding: 8px;
+      background: #f0f2f5;
+    }
+
+    .wa-composer textarea {
+      flex: 1;
+      min-height: 42px;
+      border: 0;
+      border-radius: 20px;
+      padding: 10px 12px;
+      resize: none;
+      font: inherit;
+    }
+
+    .wa-composer button {
+      border: 0;
+      border-radius: 999px;
+      padding: 0 14px;
+      background: #075e54;
+      color: #fff;
+      font-weight: 900;
+    }
+
     .homework-doubt-form textarea {
       min-height: 76px;
       border: 1px solid rgba(15, 118, 110, .24);
@@ -2282,6 +2400,23 @@
           <div class="stack" id="homeworkList"></div>
         </section>
 
+        <section class="view" id="schoolChatView">
+          <div class="wa-chat">
+            <header class="wa-chat-head">
+              <span class="wa-avatar">AN</span>
+              <div>
+                <strong>Alfred Nobel Public School</strong>
+                <span id="schoolChatMeta">School Chat</span>
+              </div>
+            </header>
+            <div class="wa-thread" id="schoolChatThread"></div>
+            <form class="wa-composer" id="schoolChatForm">
+              <textarea name="message" rows="1" required></textarea>
+              <button type="submit">Send</button>
+            </form>
+          </div>
+        </section>
+
         <section class="view" id="homeworkDoubtsView">
           <div class="section-title"><h2>Homework Doubts</h2><span id="homeworkDoubtTotal"></span></div>
           <div class="stack" id="homeworkDoubtList"></div>
@@ -2409,7 +2544,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261217-ask-button";
+    const ANPS_MOBILE_BUILD = "v=20261217-school-chat";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -3306,6 +3441,9 @@
         homeworkDoubts: (erpState.homeworkDoubts || []).filter(item =>
           normalizeAdmission(item.studentAdmissionNo || item.studentId) === normalizeAdmission(student.admissionNo)
         ),
+        schoolChats: (erpState.schoolChats || []).filter(item =>
+          normalizeAdmission(item.studentAdmissionNo || item.studentId) === normalizeAdmission(student.admissionNo)
+        ),
         classwork: (erpState.classworkEntries || []).filter(item => !item.className || className.includes(item.className)),
         notices: visibleNotices(erpState, className),
         calendar: (erpState.holidayReports || []).slice().sort((a, b) => parseCalendarDate(a.date) - parseCalendarDate(b.date)),
@@ -3453,6 +3591,7 @@
       { id: "timetable", label: "Timetable", icon: "TT" },
       { id: "syllabus", label: "Syllabus", icon: "SY" },
       { id: "homework", label: "Homework", icon: "HW" },
+      { id: "schoolChat", label: "School Chat", icon: "✉" },
       { id: "classwork", label: "Classwork", icon: "CW" },
       { id: "notice", label: "Notice", icon: noticeLogo },
       { id: "reminder", label: "Reminder", icon: "RM" },
@@ -5003,11 +5142,14 @@
       try {
         const previousNoticeSignature = lastNoticeSignature;
         const previousDoubtSignature = homeworkDoubtSignature(state.workspace?.homeworkDoubts || []);
+        const previousChatSignature = schoolChatSignature(state.workspace?.schoolChats || []);
         state.workspace = await AppApi.workspace(state.role, state.user.id);
         const nextNoticeSignature = noticeSyncSignature(state.workspace.notices || []);
         const nextDoubtSignature = homeworkDoubtSignature(state.workspace?.homeworkDoubts || []);
+        const nextChatSignature = schoolChatSignature(state.workspace?.schoolChats || []);
         const noticeChanged = previousNoticeSignature && nextNoticeSignature !== previousNoticeSignature;
         const doubtChanged = previousDoubtSignature !== nextDoubtSignature;
+        const chatChanged = previousChatSignature !== nextChatSignature;
         lastNoticeSignature = nextNoticeSignature;
         if (activeViewId === "dashboard") renderDashboard();
         renderLiveNoticePanel();
@@ -5015,11 +5157,13 @@
           renderTeacherHomeworkDoubts();
         }
         if (state.role === "student") {
+          if (activeViewId === "schoolChat" || chatChanged) renderSchoolChat();
           scheduleDueAccessPopup();
           if (!dueAccessLocked()) hideDueAccessPopup();
         }
         if (noticeChanged && !quiet) toast("New notice received");
         if (state.role === "teacher" && doubtChanged && previousDoubtSignature) toast("New homework doubt");
+        if (state.role === "student" && chatChanged && previousChatSignature) toast("New reply from school");
       } catch (error) {
         console.warn("Live workspace sync failed.", error);
       } finally {
@@ -5030,7 +5174,7 @@
     function startLiveWorkspaceSync() {
       clearInterval(liveSyncTimer);
       lastNoticeSignature = noticeSyncSignature(state.workspace?.notices || []);
-      const delay = state.role === "teacher" && activeViewId === "homeworkDoubts" ? 5000 : 30 * 1000;
+      const delay = (state.role === "teacher" && activeViewId === "homeworkDoubts") || (state.role === "student" && activeViewId === "schoolChat") ? 5000 : 30 * 1000;
       liveSyncTimer = setInterval(() => {
         if (!document.hidden) refreshLiveWorkspace({ quiet: false });
       }, delay);
@@ -5200,6 +5344,7 @@
 
     function openView(id, options = {}) {
       const previousViewId = activeViewId;
+      if (state.role !== "student" && id === "schoolChat") id = "dashboard";
       if (state.role === "student" && id === "busLocation" && !studentBusLocationEnabled()) {
         toast("Bus Location is currently turned off by the school.");
         id = "dashboard";
@@ -5220,10 +5365,15 @@
       } else if (options.replaceHistory) {
         window.history.replaceState({ anpsMobile: true, screen: "app", view: id }, "", `#${id}`);
       }
-      if (state.role === "teacher" && (id === "homeworkDoubts" || previousViewId === "homeworkDoubts") && previousViewId !== id) {
-        startLiveWorkspaceSync();
-      }
+      const liveViewChanged = previousViewId !== id && (
+        id === "homeworkDoubts" || previousViewId === "homeworkDoubts" || id === "schoolChat" || previousViewId === "schoolChat"
+      );
+      if (liveViewChanged) startLiveWorkspaceSync();
       if (state.role === "teacher" && id === "homeworkDoubts" && previousViewId !== id) {
+        refreshLiveWorkspace({ quiet: true });
+      }
+      if (state.role === "student" && id === "schoolChat" && previousViewId !== id) {
+        renderSchoolChat();
         refreshLiveWorkspace({ quiet: true });
       }
     }
@@ -5427,9 +5577,48 @@
         });
     }
 
+    let schoolChatRenderedCount = 0;
+
+    function schoolChatSignature(list = []) {
+      return (list || []).map(item => [
+        item.id || "",
+        item.updatedAt || "",
+        Array.isArray(item.messages) ? item.messages.length : 0
+      ].join(":")).join("|");
+    }
+
+    function schoolChatStamp(value) {
+      const time = new Date(value || "");
+      if (Number.isNaN(time.getTime())) return "";
+      return time.toLocaleString("en-IN", {day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"});
+    }
+
+    function renderSchoolChat() {
+      const thread = $("#schoolChatThread");
+      const meta = $("#schoolChatMeta");
+      if (!thread || state.role !== "student") return;
+      const chat = (state.workspace?.schoolChats || [])[0] || {};
+      const user = state.user || {};
+      if (meta) meta.textContent = `${user.name || "Student"} · Admission ${user.id || "-"}`;
+      const messages = Array.isArray(chat.messages) ? chat.messages : [];
+      thread.innerHTML = messages.length ? messages.map(message => {
+        const mine = String(message.from || "") !== "school";
+        return `<article class="wa-bubble ${mine ? "mine" : "theirs"}">
+          <b>${escapeHtml(message.byName || (mine ? user.name || "You" : "School"))}</b>
+          <p>${escapeHtml(message.text || "")}</p>
+          <small>${escapeHtml(schoolChatStamp(message.at))}</small>
+        </article>`;
+      }).join("") : `<p class="wa-empty">Write to the school. Your name and admission number go with the message.</p>`;
+      if (messages.length !== schoolChatRenderedCount) {
+        thread.scrollTop = thread.scrollHeight;
+        schoolChatRenderedCount = messages.length;
+      }
+    }
+
     function renderStudentViews() {
       const user = state.user;
       const ws = state.workspace;
+      renderSchoolChat();
       $("#profileScope").textContent = user.id;
       $("#profileList").innerHTML = [
         `<article class="card quick-row"><span class="quick-icon">${photoMarkup(user)}</span><div><b>${user.name}</b><span>${user.id} | ${user.className}</span></div><span class="badge">Photo</span></article>`,
@@ -6304,6 +6493,35 @@
       $("#togglePassword").setAttribute("aria-label", showing ? "Show password" : "Hide password");
       $("#togglePassword").setAttribute("aria-pressed", String(!showing));
       input.focus();
+    });
+    $("#schoolChatForm")?.addEventListener("submit", async event => {
+      event.preventDefault();
+      if (state.role !== "student") return;
+      const box = event.target.elements.message;
+      const button = event.target.querySelector("button[type='submit']");
+      const text = String(box?.value || "").trim();
+      if (!text) {
+        toast("Write your message first.");
+        return;
+      }
+      if (button) {
+        button.disabled = true;
+        button.textContent = "Sending...";
+      }
+      try {
+        const record = await AppApi.postEntry("schoolChats", "send", {message: text});
+        rememberWorkspaceItem("schoolChats", record);
+        if (box) box.value = "";
+        renderSchoolChat();
+        toast("Message sent to school.");
+      } catch (error) {
+        toast(error.message || "Message could not be sent.");
+      } finally {
+        if (button) {
+          button.disabled = false;
+          button.textContent = "Send";
+        }
+      }
     });
     $("#loginForm").addEventListener("submit", async event => {
       event.preventDefault();

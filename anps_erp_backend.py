@@ -2247,6 +2247,10 @@ def merge_state_without_losing_receipts(server_state, incoming_state):
         else:
             merged[key] = merge_object_lists(server_items, incoming_items, fields)
     merged["staffMembers"] = filter_deleted_staff(merged.get("staffMembers"), merged["deletedStaff"])
+    if "schoolChats" in incoming_state:
+        merged["schoolChats"] = merge_school_chats(server_state.get("schoolChats") or [], incoming_state.get("schoolChats") or [])
+    else:
+        merged["schoolChats"] = server_state.get("schoolChats") or []
     merged["rolePermissions"] = {
         **(server_state.get("rolePermissions") if isinstance(server_state.get("rolePermissions"), dict) else {}),
         **(incoming_state.get("rolePermissions") if isinstance(incoming_state.get("rolePermissions"), dict) else {}),
@@ -2426,6 +2430,61 @@ def merge_object_lists(server_items, incoming_items, key_fields):
         index_by_key[key or f"row:{len(merged)}"] = len(merged)
         merged.append(item)
     return merged
+
+
+def _school_chat_key(item):
+    if not isinstance(item, dict):
+        return ""
+    admission = str(item.get("studentAdmissionNo") or item.get("studentId") or "").strip().lower()
+    if admission:
+        return admission
+    return str(item.get("id") or "").strip().lower()
+
+
+def _merge_chat_messages(left, right):
+    merged = []
+    seen = set()
+    for message in [*(left or []), *(right or [])]:
+        if not isinstance(message, dict):
+            continue
+        message_id = str(message.get("id") or "").strip()
+        if not message_id or message_id in seen:
+            continue
+        seen.add(message_id)
+        merged.append(message)
+    merged.sort(key=lambda item: str(item.get("at") or ""))
+    return merged
+
+
+def merge_school_chats(server_items, incoming_items):
+    """Keep every student and school message. A later save must not drop the other side."""
+    merged = {}
+    order = []
+    for item in [*(server_items or []), *(incoming_items or [])]:
+        if not isinstance(item, dict):
+            continue
+        key = _school_chat_key(item)
+        if not key:
+            continue
+        current = merged.get(key)
+        if not current:
+            merged[key] = {**item, "messages": _merge_chat_messages(item.get("messages"), [])}
+            order.append(key)
+            continue
+        messages = _merge_chat_messages(current.get("messages"), item.get("messages"))
+        newer = item if record_updated_time(item) >= record_updated_time(current) else current
+        merged[key] = {
+            **current,
+            **item,
+            "studentName": newer.get("studentName") or current.get("studentName") or "",
+            "className": newer.get("className") or current.get("className") or "",
+            "studentAdmissionNo": current.get("studentAdmissionNo") or item.get("studentAdmissionNo") or "",
+            "messages": messages,
+            "updatedAt": (messages[-1].get("at") if messages else "") or newer.get("updatedAt") or "",
+        }
+    chats = [merged[key] for key in order]
+    chats.sort(key=lambda item: str(item.get("updatedAt") or ""), reverse=True)
+    return chats
 
 
 def merge_object_lists_keep_newer(server_items, incoming_items, key_fields):
@@ -4411,6 +4470,7 @@ _MOBILE_WORKSPACE_KEYS = (
     "holidayReports",
     "homework",
     "homeworkDoubts",
+    "schoolChats",
     "classworkEntries",
     "syllabusEntries",
     "complaintRecords",
@@ -4540,8 +4600,17 @@ def mobile_workspace_state(state, user):
         slim["studentUserAccounts"] = _matching_student_accounts(state, user.get("username"), student)
         slim["collectedPayments"] = _student_payment_slice(state, student)
         slim["teacherRatings"] = []
+        admission_key = normalize_admission_no((student or {}).get("admissionNo") or (student or {}).get("id"))
+        slim["schoolChats"] = [
+            item
+            for item in (state.get("schoolChats") or [])
+            if isinstance(item, dict)
+            and admission_key
+            and normalize_admission_no(item.get("studentAdmissionNo") or item.get("studentId")) == admission_key
+        ]
         return slim
     slim["students"] = state.get("students") if isinstance(state.get("students"), list) else []
+    slim["schoolChats"] = []
     slim["collectedPayments"] = state.get("collectedPayments") if isinstance(state.get("collectedPayments"), dict) else {}
     slim["deletedPaymentReceipts"] = state.get("deletedPaymentReceipts") if isinstance(state.get("deletedPaymentReceipts"), dict) else {}
     slim["studentUserAccounts"] = []
@@ -4573,6 +4642,7 @@ _MOBILE_ENTRY_ROLES = {
     "teacherAdvisories": {"teacher"},
     "homework": {"teacher"},
     "homeworkDoubts": {"student", "teacher"},
+    "schoolChats": {"student"},
     "complaintRecords": {"student", "teacher"},
 }
 
@@ -5329,6 +5399,45 @@ def apply_mobile_entry(state, user, collection, mode, payload):
             "updatedAt": now,
         }
         records[index] = entry
+        return entry
+
+    if collection == "schoolChats" and mode == "send" and role == "student":
+        message = _clip_text(payload.get("message"), 2000)
+        if not message:
+            raise ValueError("Write your message first.")
+        records = _entry_list(state, collection)
+        wanted = normalize_admission_no(admission)
+        index = -1
+        for item_index, item in enumerate(records):
+            if not isinstance(item, dict):
+                continue
+            if normalize_admission_no(item.get("studentAdmissionNo") or item.get("studentId")) == wanted:
+                index = item_index
+                break
+        previous = records[index] if index >= 0 else {}
+        messages = list(previous.get("messages") or []) if isinstance(previous.get("messages"), list) else []
+        messages.append({
+            "id": f"SCM-{int(datetime.now().timestamp() * 1000)}",
+            "from": "student",
+            "text": message,
+            "at": now,
+            "byName": student_name,
+        })
+        entry = {
+            "id": previous.get("id") or f"SC-{wanted or admission}",
+            "studentAdmissionNo": admission,
+            "studentId": admission,
+            "studentName": student_name,
+            "className": class_name,
+            "messages": messages[-400:],
+            "createdAt": previous.get("createdAt") or now,
+            "updatedAt": now,
+            "source": "Student App",
+        }
+        if index >= 0:
+            records[index] = entry
+        else:
+            records.insert(0, entry)
         return entry
 
     raise ValueError("This entry cannot be saved")

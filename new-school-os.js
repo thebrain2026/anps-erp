@@ -17,6 +17,8 @@ const teacherAdvisories = [];
 const teacherRatings = [];
 const homework = [];
 const homeworkDoubts = [];
+const schoolChats = [];
+let schoolChatAdmission = "";
 const deletedHomeworkIds = {};
 const admissionEnquiries = [];
 const complaintRecords = [];
@@ -378,6 +380,7 @@ const titleMap = {
   addHomework: "Add Homework",
   teacherHomework: "Teachers Homework",
   homeworkDoubts: "Homework Doubts",
+  schoolChat: "School Chat",
   dailyAssignment: "Daily Assignment",
   reportStudentInformation: "Student Information Report",
   dailyCollectionReport: "Daily Collection Report",
@@ -423,7 +426,7 @@ const ACCESS_PERMISSION_MODULES = Object.keys(titleMap);
 const ACCESS_ACTIONS = ["view", "add", "edit", "delete", "print"];
 const ACCESS_PERMISSION_GROUPS = [
   {name: "Dashboard", modules: ["dashboard", "dashboardFeesCollection"]},
-  {name: "Front Office", modules: ["admissionEnquiry", "complaintRegister", "complaintsDesk"]},
+  {name: "Front Office", modules: ["admissionEnquiry", "complaintRegister", "complaintsDesk", "schoolChat"]},
   {name: "Student Information", modules: ["students", "studentAdmission", "promoteStudents", "disableStudent", "bulkDeleteStudent", "studentAbsence"]},
   {name: "Fees Collection", modules: ["finance", "feeBook", "bankBook", "bankReconciliation", "dueFeesSearch", "dayBoarders", "roboticsStudents", "tuitionFeeStudents", "transportFeeStudents", "upiPaymentVerification", "feeMaster", "feeGroup", "addClassSection", "tuitionFineSetup", "feeReminder"]},
   {name: "Human Resources", modules: ["staffDetails", "staffAttendance", "applyLeave", "leaveType", "approveLeave", "teachersRating", "teacherAdvisory", "department", "designation", "disabledStaff"]},
@@ -556,6 +559,7 @@ function getAppStateSnapshot() {
     teacherRatings,
     homework,
     homeworkDoubts,
+    schoolChats,
     deletedHomeworkIds: {...deletedHomeworkIds},
     admissionEnquiries,
     complaintRecords,
@@ -1446,6 +1450,38 @@ function mergeStateSnapshots(remoteState = {}, localState = {}) {
   return merged;
 }
 
+function mergeSchoolChats(remoteList = [], localList = []) {
+  const byKey = new Map();
+  [...remoteList, ...localList].forEach(item => {
+    if (!item || typeof item !== "object") return;
+    const key = String(item.studentAdmissionNo || item.studentId || item.id || "").trim().toLowerCase();
+    if (!key) return;
+    const current = byKey.get(key);
+    const incomingMessages = Array.isArray(item.messages) ? item.messages : [];
+    if (!current) {
+      byKey.set(key, {...item, messages: incomingMessages.slice()});
+      return;
+    }
+    const messages = new Map();
+    [...(current.messages || []), ...incomingMessages].forEach(message => {
+      const id = String(message?.id || "").trim();
+      if (id) messages.set(id, message);
+    });
+    const mergedMessages = [...messages.values()].sort((a, b) => String(a.at || "").localeCompare(String(b.at || "")));
+    const newer = getRecordUpdatedTime(item) >= getRecordUpdatedTime(current) ? item : current;
+    byKey.set(key, {
+      ...current,
+      ...item,
+      studentName: newer.studentName || current.studentName || "",
+      className: newer.className || current.className || "",
+      studentAdmissionNo: current.studentAdmissionNo || item.studentAdmissionNo || "",
+      messages: mergedMessages,
+      updatedAt: mergedMessages.at(-1)?.at || newer.updatedAt || ""
+    });
+  });
+  return [...byKey.values()].sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+}
+
 function mergeSetupSafeState(backendState = {}, localSnapshot = {}) {
   const deletedMap = getDeletedPaymentReceiptMap(backendState.deletedPaymentReceipts, localSnapshot.deletedPaymentReceipts);
   const deletedTransportMap = mergeDeletedTransportRecords(backendState.deletedTransportRecords, localSnapshot.deletedTransportRecords);
@@ -1488,6 +1524,7 @@ function mergeSetupSafeState(backendState = {}, localSnapshot = {}) {
       deletedStaffMap
     ),
     classTimetableEntries: mergeClassTimetableEntries(backendState.classTimetableEntries, localSnapshot.classTimetableEntries, deletedTimetableMap),
+    schoolChats: mergeSchoolChats(backendState.schoolChats || [], localSnapshot.schoolChats || []),
     rolePermissions: {...(backendState.rolePermissions || {}), ...(localSnapshot.rolePermissions || {})},
     rolePermissionAudit: {...(backendState.rolePermissionAudit || {}), ...(localSnapshot.rolePermissionAudit || {})},
     staffBiometricDevice: {...(backendState.staffBiometricDevice || {}), ...(localSnapshot.staffBiometricDevice || {})},
@@ -1862,6 +1899,9 @@ function applySavedState(saved = {}) {
     if (Array.isArray(saved.homeworkDoubts)) {
       homeworkDoubts.splice(0, homeworkDoubts.length, ...saved.homeworkDoubts);
     }
+    if (Array.isArray(saved.schoolChats)) {
+      schoolChats.splice(0, schoolChats.length, ...saved.schoolChats);
+    }
     if (Array.isArray(saved.admissionEnquiries)) {
       admissionEnquiries.splice(0, admissionEnquiries.length, ...saved.admissionEnquiries);
     }
@@ -2112,6 +2152,8 @@ function applyProductionCleanSeedOnce() {
   teacherRatings.splice(0, teacherRatings.length);
   homework.splice(0, homework.length);
   homeworkDoubts.splice(0, homeworkDoubts.length);
+  schoolChats.splice(0, schoolChats.length);
+  schoolChatAdmission = "";
   Object.keys(deletedHomeworkIds).forEach(key => delete deletedHomeworkIds[key]);
   admissionEnquiries.splice(0, admissionEnquiries.length);
   complaintRecords.splice(0, complaintRecords.length);
@@ -2620,6 +2662,7 @@ function renderActiveView(viewName = document.querySelector(".view.active")?.id 
   if (viewName === "teacherNoticeRequests") renderTeacherNoticeRequests();
   if (viewName === "addHomework" || viewName === "teacherHomework" || viewName === "dailyAssignment" || viewName === "homeworkDoubts") renderHomeworkModule();
   if (viewName === "complaintsDesk") renderComplaintsDesk();
+  if (viewName === "schoolChat") renderSchoolChat();
   if (viewName === "admissionEnquiry") renderAdmissionEnquiryModule();
   if (viewName === "classTimetable") renderClassTimetable();
   if (viewName === "teacherTimetable") renderTeacherTimetable();
@@ -6557,6 +6600,61 @@ function renderModules() {
   `).join("") || `<article><div><strong>No module activity</strong><small>Operational records will appear after entry.</small></div><span class="status-pill stable">Empty</span></article>`;
 }
 
+function schoolChatStamp(value) {
+  const time = new Date(value || "");
+  if (Number.isNaN(time.getTime())) return "";
+  return time.toLocaleString("en-IN", {day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit"});
+}
+
+function renderSchoolChat() {
+  const list = document.getElementById("schoolChatList");
+  const head = document.getElementById("schoolChatHead");
+  const thread = document.getElementById("schoolChatThread");
+  const form = document.getElementById("schoolChatForm");
+  if (!list || !head || !thread || !form) return;
+  const chats = schoolChats.slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
+  if (!chats.some(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission)) {
+    schoolChatAdmission = String(chats[0]?.studentAdmissionNo || "").trim();
+  }
+  const selected = chats.find(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission) || null;
+  list.innerHTML = chats.length ? chats.map(item => {
+    const admission = String(item.studentAdmissionNo || "").trim();
+    const messages = Array.isArray(item.messages) ? item.messages : [];
+    const last = messages[messages.length - 1] || {};
+    return `<button class="school-chat-row ${admission === schoolChatAdmission ? "active" : ""}" type="button" data-school-chat="${escapeHtml(admission)}">
+      <span class="school-chat-avatar">${escapeHtml(String(item.studentName || "S").trim().slice(0, 1).toUpperCase())}</span>
+      <span class="school-chat-copy">
+        <strong>${escapeHtml(item.studentName || "Student")}</strong>
+        <em>Admission ${escapeHtml(admission || "-")}</em>
+        <small>${escapeHtml(last.text || "")}</small>
+      </span>
+      <time>${escapeHtml(schoolChatStamp(item.updatedAt))}</time>
+    </button>`;
+  }).join("") : `<p class="school-chat-empty">No inquiry yet. When a student writes from the app, the name and admission number will appear here.</p>`;
+  if (!selected) {
+    head.innerHTML = `<div><strong>School Chat</strong><span>Choose a student</span></div>`;
+    thread.innerHTML = `<p class="school-chat-empty">Student messages will open here.</p>`;
+    form.hidden = true;
+    return;
+  }
+  form.hidden = false;
+  head.innerHTML = `<div><strong>${escapeHtml(selected.studentName || "Student")}</strong><span>Admission ${escapeHtml(selected.studentAdmissionNo || "-")}${selected.className ? ` · ${escapeHtml(selected.className)}` : ""}</span></div>`;
+  const messages = Array.isArray(selected.messages) ? selected.messages : [];
+  const previousCount = Number(thread.dataset.count || 0);
+  thread.innerHTML = messages.map(message => {
+    const mine = String(message.from || "") === "school";
+    return `<article class="school-chat-bubble ${mine ? "mine" : "theirs"}">
+      <b>${escapeHtml(message.byName || (mine ? "School" : selected.studentName || "Student"))}</b>
+      <p>${escapeHtml(message.text || "")}</p>
+      <time>${escapeHtml(schoolChatStamp(message.at))}</time>
+    </article>`;
+  }).join("") || `<p class="school-chat-empty">No message in this chat yet.</p>`;
+  if (messages.length !== previousCount) {
+    thread.scrollTop = thread.scrollHeight;
+    thread.dataset.count = String(messages.length);
+  }
+}
+
 function resetAdmissionEnquiryEditing() {
   editingAdmissionEnquiryIndex = -1;
   if (admissionEnquiryForm) {
@@ -8597,6 +8695,10 @@ function normalizeRolePermission(roleName = "") {
     const isNewModule = !rolePermissions[cleanRole][moduleId];
     if (isNewModule) rolePermissions[cleanRole][moduleId] = {};
     ACCESS_ACTIONS.forEach(action => {
+      if (moduleId === "schoolChat" && /front\s*office/i.test(cleanRole)) {
+        rolePermissions[cleanRole][moduleId][action] = action === "view" || action === "add";
+        return;
+      }
       if (isNewModule && (moduleId === "dayBoarders" || moduleId === "roboticsStudents" || moduleId === "tuitionFeeStudents" || moduleId === "transportFeeStudents") && action === "view") {
         rolePermissions[cleanRole][moduleId][action] = true;
         return;
@@ -17052,6 +17154,41 @@ admissionEnquiryForm?.addEventListener("submit", event => {
   saveAppState();
   renderAdmissionEnquiryModule();
   showToast("Admission enquiry saved.");
+});
+
+document.getElementById("schoolChat")?.addEventListener("click", event => {
+  const row = event.target.closest("[data-school-chat]");
+  if (!row) return;
+  schoolChatAdmission = row.dataset.schoolChat || "";
+  renderSchoolChat();
+});
+
+document.getElementById("schoolChatForm")?.addEventListener("submit", event => {
+  event.preventDefault();
+  if (!isCurrentRoleAdmin() && !canCurrentRoleAccessModule("schoolChat", "add")) {
+    showToast("Only Admin and Front Office can reply.");
+    return;
+  }
+  const box = event.target.elements.message;
+  const text = String(box?.value || "").trim();
+  if (!text || !schoolChatAdmission) return;
+  const index = schoolChats.findIndex(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission);
+  if (index < 0) return;
+  const user = getLoggedInBackendUser() || {};
+  const now = new Date().toISOString();
+  const messages = Array.isArray(schoolChats[index].messages) ? schoolChats[index].messages.slice() : [];
+  messages.push({
+    id: `SCM-${Date.now()}`,
+    from: "school",
+    text: text.slice(0, 2000),
+    at: now,
+    byName: user.full_name || user.fullName || user.name || user.username || "School"
+  });
+  schoolChats[index] = {...schoolChats[index], messages, updatedAt: now};
+  if (box) box.value = "";
+  saveAppState();
+  renderSchoolChat();
+  showToast("Reply sent.");
 });
 
 complaintRegisterForm?.addEventListener("submit", event => {
