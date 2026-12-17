@@ -2400,7 +2400,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261217-homework-class";
+    const ANPS_MOBILE_BUILD = "v=20261217-homework-box";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -4627,7 +4627,7 @@
         ${translator}
         ${homeworkDoubtThreadMarkup(thread)}
         <form class="homework-doubt-form" data-homework-doubt="${escapeHtml(key)}">
-          <textarea name="message" placeholder="Ask your teacher if you do not understand this homework" required></textarea>
+          <textarea name="message" required></textarea>
           <button type="submit">${thread ? "Send Another Question" : "Ask Teacher"}</button>
         </form>
       </article>`;
