@@ -638,6 +638,14 @@
       margin-top: 12px;
     }
 
+    .homework-doubt-form.is-closed {
+      display: none;
+    }
+
+    .homework-doubt-open {
+      margin-top: 12px;
+    }
+
     .homework-doubt-form textarea {
       min-height: 76px;
       border: 1px solid rgba(15, 118, 110, .24);
@@ -650,6 +658,7 @@
       resize: vertical;
     }
 
+    .homework-doubt-open,
     .homework-doubt-form button,
     .homework-doubt-reply-form button {
       justify-self: start;
@@ -2400,7 +2409,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261217-homework-doubt";
+    const ANPS_MOBILE_BUILD = "v=20261217-ask-button";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -4622,7 +4631,8 @@
         ${attachment}
         ${translator}
         ${homeworkDoubtThreadMarkup(thread)}
-        <form class="homework-doubt-form" data-homework-doubt="${escapeHtml(key)}">
+        <button class="homework-doubt-open" type="button" data-open-homework-doubt="${escapeHtml(key)}">${thread ? "Send Another Question" : "Ask Teacher"}</button>
+        <form class="homework-doubt-form is-closed" data-homework-doubt="${escapeHtml(key)}">
           <textarea name="message" required></textarea>
           <button type="submit">${thread ? "Send Another Question" : "Ask Teacher"}</button>
         </form>
@@ -6098,6 +6108,16 @@
           const target = button.nextElementSibling;
           target?.classList.toggle("show");
           button.textContent = target?.classList.contains("show") ? "Hide Bengali translation" : "View Bengali translation";
+        });
+      });
+      document.querySelectorAll("[data-open-homework-doubt]").forEach(button => {
+        button.addEventListener("click", () => {
+          const key = button.dataset.openHomeworkDoubt || "";
+          const form = [...document.querySelectorAll("[data-homework-doubt]")].find(item => item.dataset.homeworkDoubt === key);
+          if (!form) return;
+          button.hidden = true;
+          form.classList.remove("is-closed");
+          form.elements.message?.focus();
         });
       });
       document.querySelectorAll("[data-homework-doubt]").forEach(form => {
