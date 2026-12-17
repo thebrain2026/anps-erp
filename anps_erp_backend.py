@@ -699,12 +699,33 @@ def shorten_push_body(text, fallback):
     return body
 
 
+def _doubt_teacher_targets(state, doubt):
+    doubt = doubt if isinstance(doubt, dict) else {}
+    ids = {
+        str(doubt.get("teacherId") or "").strip().lower(),
+        str(doubt.get("teacherLoginId") or "").strip().lower(),
+    } - {""}
+    names = {str(doubt.get("teacherName") or "").strip().lower()} - {""}
+    for account in (state or {}).get("userAccessAccounts") or []:
+        if not isinstance(account, dict):
+            continue
+        account_staff = str(account.get("staffId") or "").strip().lower()
+        account_login = str(account.get("loginId") or account.get("username") or "").strip().lower()
+        account_name = str(account.get("staffName") or account.get("name") or "").strip().lower()
+        if account_staff in ids or account_login in ids or (account_name and account_name in names):
+            if account_staff:
+                ids.add(account_staff)
+            if account_login:
+                ids.add(account_login)
+            if account_name:
+                names.add(account_name)
+    return ids, names
+
+
 def send_homework_doubt_push(payload):
     doubt = payload.get("doubt") if isinstance(payload.get("doubt"), dict) else payload
     state = read_state() or {}
-    teacher_id = str(doubt.get("teacherId") or doubt.get("teacherLoginId") or "").strip().lower()
-    teacher_login = str(doubt.get("teacherLoginId") or "").strip().lower()
-    teacher_name = str(doubt.get("teacherName") or "").strip().lower()
+    teacher_ids, teacher_names = _doubt_teacher_targets(state, doubt)
     matched_records = []
     tokens = []
     for item in state.get("mobilePushTokens", []) or []:
@@ -717,15 +738,7 @@ def send_homework_doubt_push(payload):
         name = str(item.get("name") or "").strip().lower()
         if role and role not in {"teacher", "staff", "admin", "master admin"}:
             continue
-        if teacher_id and user_id == teacher_id:
-            tokens.append(item.get("token"))
-            matched_records.append(item)
-            continue
-        if teacher_login and user_id == teacher_login:
-            tokens.append(item.get("token"))
-            matched_records.append(item)
-            continue
-        if teacher_name and name == teacher_name:
+        if (user_id and user_id in teacher_ids) or (name and name in teacher_names):
             tokens.append(item.get("token"))
             matched_records.append(item)
     student_name = str(doubt.get("studentName") or "Student").strip()
@@ -4713,6 +4726,98 @@ def _clean_leave_attachment(attachment):
     }
 
 
+def _class_labels_match(left, right):
+    first = " ".join(str(left or "").split()).strip().lower()
+    second = " ".join(str(right or "").split()).strip().lower()
+    if not first or not second:
+        return False
+    if first == second:
+        return True
+    return (
+        first.startswith(second + " ")
+        or first.startswith(second + "-")
+        or second.startswith(first + " ")
+        or second.startswith(first + "-")
+    )
+
+
+def _staff_identity_values(staff):
+    if not isinstance(staff, dict):
+        return set()
+    return {
+        str(staff.get("staffId") or "").strip().lower(),
+        str(staff.get("id") or "").strip().lower(),
+        str(staff.get("email") or "").strip().lower(),
+        str(staff.get("name") or staff.get("staffName") or "").strip().lower(),
+    } - {""}
+
+
+def _staff_login(state, staff):
+    if not isinstance(staff, dict):
+        return ""
+    staff_id = str(staff.get("staffId") or staff.get("id") or "").strip().lower()
+    name = str(staff.get("name") or staff.get("staffName") or "").strip().lower()
+    for account in state.get("userAccessAccounts") or []:
+        if not isinstance(account, dict):
+            continue
+        account_staff = str(account.get("staffId") or "").strip().lower()
+        account_name = str(account.get("staffName") or account.get("name") or "").strip().lower()
+        if (staff_id and account_staff == staff_id) or (name and account_name == name):
+            return str(account.get("loginId") or account.get("username") or "").strip()
+    return ""
+
+
+def _find_staff_for_homework(state, homework):
+    homework = homework if isinstance(homework, dict) else {}
+    wanted = {
+        str(homework.get("teacherId") or "").strip().lower(),
+        str(homework.get("teacherLoginId") or "").strip().lower(),
+        str(homework.get("teacherName") or "").strip().lower(),
+    } - {""}
+    staff_list = [
+        item
+        for item in (state.get("staffMembers") or state.get("staff") or [])
+        if isinstance(item, dict)
+    ]
+    for staff in staff_list:
+        if _staff_identity_values(staff) & wanted:
+            return staff
+    subject = str(homework.get("subject") or "").strip().lower()
+    class_name = str(homework.get("className") or homework.get("class") or "").strip()
+    if not subject or not class_name:
+        return None
+    for item in state.get("classTimetableEntries") or []:
+        if not isinstance(item, dict):
+            continue
+        item_subject = str(item.get("subject") or "").strip().lower()
+        item_class = str(item.get("className") or item.get("class") or "").strip()
+        item_section = str(item.get("sectionName") or item.get("section") or "").strip()
+        full_class = " ".join(part for part in (item_class, item_section) if part)
+        if item_subject != subject or not (
+            _class_labels_match(class_name, item_class) or _class_labels_match(class_name, full_class)
+        ):
+            continue
+        teacher_text = str(item.get("teacher") or item.get("teacherName") or "").strip().lower()
+        for staff in staff_list:
+            values = _staff_identity_values(staff)
+            if any(value and value in teacher_text for value in values):
+                return staff
+    return None
+
+
+def _doubt_teacher(state, homework):
+    staff = _find_staff_for_homework(state, homework)
+    if not staff:
+        return (
+            str((homework or {}).get("teacherId") or "").strip(),
+            str((homework or {}).get("teacherLoginId") or "").strip(),
+            str((homework or {}).get("teacherName") or "").strip() or "Teacher",
+        )
+    staff_id = str(staff.get("staffId") or staff.get("id") or "").strip()
+    name = str(staff.get("name") or staff.get("staffName") or "").strip() or "Teacher"
+    return staff_id, _staff_login(state, staff), name
+
+
 def _find_homework_for_doubt(state, payload):
     homework_id = _clip_text(payload.get("homeworkId"), 160)
     subject = _clip_text(payload.get("subject"), 120).lower()
@@ -4904,6 +5009,7 @@ def apply_mobile_entry(state, user, collection, mode, payload):
                 index = item_index
                 break
         previous = records[index] if index >= 0 else {}
+        teacher_id, teacher_login, teacher_name = _doubt_teacher(state, homework)
         entry = {
             "id": previous.get("id") or f"HD-{int(datetime.now().timestamp() * 1000)}",
             "homeworkId": homework_key,
@@ -4915,9 +5021,9 @@ def apply_mobile_entry(state, user, collection, mode, payload):
             "studentId": admission,
             "studentAdmissionNo": admission,
             "studentName": student_name,
-            "teacherId": _clip_text(homework.get("teacherId"), 80),
-            "teacherLoginId": _clip_text(homework.get("teacherLoginId"), 80),
-            "teacherName": _clip_text(homework.get("teacherName"), 120) or "Teacher",
+            "teacherId": _clip_text(teacher_id, 80),
+            "teacherLoginId": _clip_text(teacher_login, 80),
+            "teacherName": _clip_text(teacher_name, 120) or "Teacher",
             "message": message,
             "replies": previous.get("replies") if isinstance(previous.get("replies"), list) else [],
             "status": "Open",

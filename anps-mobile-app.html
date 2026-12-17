@@ -2400,7 +2400,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261217-homework-box";
+    const ANPS_MOBILE_BUILD = "v=20261217-homework-doubt";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -2639,7 +2639,7 @@
           message: text
         });
         rememberWorkspaceItem("homeworkDoubts", record);
-        this.request("/notifications/homework-doubt", {
+        await this.request("/notifications/homework-doubt", {
           method: "POST",
           body: JSON.stringify({doubt: record})
         }).catch(error => console.warn("Homework doubt notification failed", error));
@@ -3417,11 +3417,7 @@
           }),
         syllabus: erpState.syllabusEntries || [],
         homework: erpState.homework || [],
-        homeworkDoubts: (erpState.homeworkDoubts || []).filter(item =>
-          normalizeText(item.teacherId) === normalizeText(state.user.id)
-          || normalizeText(item.teacherLoginId).toLowerCase() === normalizeText(userId).toLowerCase()
-          || normalizeText(item.teacherName).toLowerCase() === normalizeText(state.user.name).toLowerCase()
-        ),
+        homeworkDoubts: (erpState.homeworkDoubts || []).filter(item => teacherOwnsHomeworkDoubt(item, subjects, userId)),
         classwork: erpState.classworkEntries || [],
         notices: erpState.notices || [],
         teacherNoticeRequests: (erpState.teacherNoticeRequests || []).filter(item =>
@@ -4996,17 +4992,24 @@
       liveSyncInFlight = true;
       try {
         const previousNoticeSignature = lastNoticeSignature;
+        const previousDoubtSignature = homeworkDoubtSignature(state.workspace?.homeworkDoubts || []);
         state.workspace = await AppApi.workspace(state.role, state.user.id);
         const nextNoticeSignature = noticeSyncSignature(state.workspace.notices || []);
+        const nextDoubtSignature = homeworkDoubtSignature(state.workspace?.homeworkDoubts || []);
         const noticeChanged = previousNoticeSignature && nextNoticeSignature !== previousNoticeSignature;
+        const doubtChanged = previousDoubtSignature !== nextDoubtSignature;
         lastNoticeSignature = nextNoticeSignature;
         if (activeViewId === "dashboard") renderDashboard();
         renderLiveNoticePanel();
+        if (state.role === "teacher" && (activeViewId === "homeworkDoubts" || doubtChanged)) {
+          renderTeacherHomeworkDoubts();
+        }
         if (state.role === "student") {
           scheduleDueAccessPopup();
           if (!dueAccessLocked()) hideDueAccessPopup();
         }
         if (noticeChanged && !quiet) toast("New notice received");
+        if (state.role === "teacher" && doubtChanged && previousDoubtSignature) toast("New homework doubt");
       } catch (error) {
         console.warn("Live workspace sync failed.", error);
       } finally {
@@ -5017,12 +5020,10 @@
     function startLiveWorkspaceSync() {
       clearInterval(liveSyncTimer);
       lastNoticeSignature = noticeSyncSignature(state.workspace?.notices || []);
-      window.setTimeout(() => {
-        if (!document.hidden) refreshLiveWorkspace({ quiet: true });
-      }, 2500);
+      const delay = state.role === "teacher" && activeViewId === "homeworkDoubts" ? 5000 : 30 * 1000;
       liveSyncTimer = setInterval(() => {
         if (!document.hidden) refreshLiveWorkspace({ quiet: false });
-      }, 30 * 1000);
+      }, delay);
     }
 
     function stopLiveWorkspaceSync() {
@@ -5208,6 +5209,12 @@
         window.history[historyMethod]({ anpsMobile: true, screen: "app", view: id }, "", `#${id}`);
       } else if (options.replaceHistory) {
         window.history.replaceState({ anpsMobile: true, screen: "app", view: id }, "", `#${id}`);
+      }
+      if (state.role === "teacher" && (id === "homeworkDoubts" || previousViewId === "homeworkDoubts") && previousViewId !== id) {
+        startLiveWorkspaceSync();
+      }
+      if (state.role === "teacher" && id === "homeworkDoubts" && previousViewId !== id) {
+        refreshLiveWorkspace({ quiet: true });
       }
     }
 
@@ -5557,6 +5564,24 @@
       meta.textContent = admissionNo ? `Selected: ${studentName || "Student"} | Admission No: ${admissionNo} | ${className || "-"}` : "No assigned student found.";
     }
 
+    function teacherOwnsHomeworkDoubt(item = {}, subjects = [], userId = "") {
+      const ownIds = [state.user?.id, userId].map(value => normalizeText(value).toLowerCase()).filter(Boolean);
+      const ownName = normalizeText(state.user?.name).toLowerCase();
+      const teacherId = normalizeText(item.teacherId).toLowerCase();
+      const teacherLogin = normalizeText(item.teacherLoginId).toLowerCase();
+      const teacherName = normalizeText(item.teacherName).toLowerCase();
+      if (teacherId && ownIds.includes(teacherId)) return true;
+      if (teacherLogin && ownIds.includes(teacherLogin)) return true;
+      if (teacherName && ownName && teacherName === ownName) return true;
+      const subject = normalizeText(item.subject).toLowerCase();
+      const className = item.className || item.class;
+      if (!subject || !className) return false;
+      return (subjects || []).some(assignment =>
+        normalizeText(assignment.subject).toLowerCase() === subject
+        && homeworkIsForStudentClass(className, assignment.className)
+      );
+    }
+
     function teacherHomeworkDoubtCard(item = {}) {
       const replies = Array.isArray(item.replies) ? item.replies : [];
       return `<article class="card homework-card">
@@ -5673,10 +5698,7 @@
         ? (ws.teacherAdvisories || []).map(item => teacherAdvisoryCard(item)).join("")
         : card({ title: "No Teacher Advisory", meta: "No advisory has been sent to you.", body: "Private advisories from the school ERP will appear here.", badge: "Clear", status: "ok" });
       renderVoiceFeeAssistant();
-      $("#homeworkDoubtTotal").textContent = `${(ws.homeworkDoubts || []).length} chats`;
-      $("#homeworkDoubtList").innerHTML = (ws.homeworkDoubts || []).length
-        ? (ws.homeworkDoubts || []).map(item => teacherHomeworkDoubtCard(item)).join("")
-        : card({ title: "No Homework Doubt", meta: "Student questions will appear here.", body: "When a student asks about homework, you can reply from this page.", badge: "Clear", status: "ok" });
+      renderTeacherHomeworkDoubts();
       const summary = ratingSummary(ws.ratings);
       $("#ratingTitle").textContent = "My Ratings";
       $("#ratingTotal").textContent = `${summary.avg}/5`;
@@ -5695,6 +5717,59 @@
       $("#feesList").innerHTML = "";
       $("#receiptList").innerHTML = "";
       bindTeacherForms();
+    }
+
+    function homeworkDoubtSignature(list = []) {
+      return (list || []).map(item => [
+        item.id || "",
+        item.updatedAt || item.createdAt || "",
+        item.status || "",
+        Array.isArray(item.replies) ? item.replies.length : 0
+      ].join(":")).join("|");
+    }
+
+    function renderTeacherHomeworkDoubts() {
+      const list = state.workspace?.homeworkDoubts || [];
+      const host = $("#homeworkDoubtList");
+      const total = $("#homeworkDoubtTotal");
+      if (!host || !total) return;
+      if (host.contains(document.activeElement)) return;
+      total.textContent = `${list.length} chats`;
+      host.innerHTML = list.length
+        ? list.map(item => teacherHomeworkDoubtCard(item)).join("")
+        : card({ title: "No Homework Doubt", meta: "Student questions will appear here.", body: "When a student asks about homework, you can reply from this page.", badge: "Clear", status: "ok" });
+      bindHomeworkDoubtReplies();
+    }
+
+    function bindHomeworkDoubtReplies() {
+      document.querySelectorAll("#homeworkDoubtList [data-homework-doubt-reply]").forEach(form => form.addEventListener("submit", async event => {
+        event.preventDefault();
+        const doubtId = form.dataset.homeworkDoubtReply || "";
+        const message = form.elements.message?.value || "";
+        const button = form.querySelector("button[type='submit']");
+        if (!message.trim()) {
+          toast("Reply is required.");
+          return;
+        }
+        if (button) {
+          button.disabled = true;
+          button.classList.add("clicked", "saving");
+          button.textContent = "Sending...";
+        }
+        try {
+          await AppApi.replyHomeworkDoubt(doubtId, message);
+          state.workspace = await AppApi.workspace(state.role, state.user.id);
+          renderTeacherViews();
+          toast("Reply sent to student.");
+        } catch (error) {
+          toast(error.message || "Reply could not be sent.");
+          if (button) {
+            button.disabled = false;
+            button.classList.remove("clicked", "saving");
+            button.textContent = "Send Reply";
+          }
+        }
+      }));
     }
 
     function bindTeacherForms() {
@@ -5730,33 +5805,6 @@
             button.disabled = false;
             button.classList.remove("clicked", "saving");
             button.textContent = "Submit Explanation";
-          }
-        }
-      }));
-      document.querySelectorAll("[data-homework-doubt-reply]").forEach(form => form.addEventListener("submit", async event => {
-        event.preventDefault();
-        const doubtId = form.dataset.homeworkDoubtReply || "";
-        const message = form.elements.message?.value || "";
-        const button = form.querySelector("button[type='submit']");
-        if (!message.trim()) {
-          toast("Reply is required.");
-          return;
-        }
-        if (button) {
-          button.disabled = true;
-          button.classList.add("clicked", "saving");
-          button.textContent = "Sending...";
-        }
-        try {
-          await AppApi.replyHomeworkDoubt(doubtId, message);
-          renderTeacherViews();
-          toast("Reply sent to student.");
-        } catch (error) {
-          toast(error.message || "Reply could not be sent.");
-          if (button) {
-            button.disabled = false;
-            button.classList.remove("clicked", "saving");
-            button.textContent = "Send Reply";
           }
         }
       }));
@@ -6200,6 +6248,9 @@
       openView("dashboard", { replaceHistory: true });
       scheduleReminderCheck();
       startLiveWorkspaceSync();
+      window.setTimeout(() => {
+        if (!document.hidden) refreshLiveWorkspace({ quiet: true });
+      }, 2500);
       if (role === "student") startStudentActivityTracking();
       await registerCurrentPushToken();
       if (epoch !== authEpoch) return;
