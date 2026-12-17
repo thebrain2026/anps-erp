@@ -665,16 +665,6 @@
       color: #fff;
     }
 
-    .wa-back {
-      border: 0;
-      border-radius: 999px;
-      min-height: 34px;
-      padding: 0 12px;
-      background: rgba(255,255,255,.16);
-      color: #fff;
-      font-weight: 900;
-    }
-
     .wa-chat-head .wa-avatar {
       display: grid;
       place-items: center;
@@ -2413,7 +2403,6 @@
         <section class="view" id="schoolChatView">
           <div class="wa-chat">
             <header class="wa-chat-head">
-              <button class="wa-back" id="schoolChatBack" type="button">Back</button>
               <span class="wa-avatar">AN</span>
               <div>
                 <strong>Alfred Nobel Public School</strong>
@@ -2555,7 +2544,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261217-chat-back";
+    const ANPS_MOBILE_BUILD = "v=20261217-school-chat";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -5356,7 +5345,6 @@
     function openView(id, options = {}) {
       const previousViewId = activeViewId;
       if (state.role !== "student" && id === "schoolChat") id = "dashboard";
-      if (id === "schoolChat" && previousViewId && previousViewId !== "schoolChat") schoolChatReturnView = previousViewId;
       if (state.role === "student" && id === "busLocation" && !studentBusLocationEnabled()) {
         toast("Bus Location is currently turned off by the school.");
         id = "dashboard";
@@ -5590,7 +5578,6 @@
     }
 
     let schoolChatRenderedCount = 0;
-    let schoolChatReturnView = "dashboard";
 
     function schoolChatSignature(list = []) {
       return (list || []).map(item => [
@@ -6506,10 +6493,6 @@
       $("#togglePassword").setAttribute("aria-label", showing ? "Show password" : "Hide password");
       $("#togglePassword").setAttribute("aria-pressed", String(!showing));
       input.focus();
-    });
-    $("#schoolChatBack")?.addEventListener("click", () => {
-      const target = schoolChatReturnView && schoolChatReturnView !== "schoolChat" ? schoolChatReturnView : "dashboard";
-      openView(target);
     });
     $("#schoolChatForm")?.addEventListener("submit", async event => {
       event.preventDefault();

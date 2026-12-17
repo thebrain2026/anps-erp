@@ -19,7 +19,6 @@ const homework = [];
 const homeworkDoubts = [];
 const schoolChats = [];
 let schoolChatAdmission = "";
-let schoolChatAtList = true;
 const deletedHomeworkIds = {};
 const admissionEnquiries = [];
 const complaintRecords = [];
@@ -2437,14 +2436,35 @@ function isCurrentRoleAdmin() {
   return isProtectedRoleName(getCurrentTopbarRole()) || /admin|administrator|principal/i.test(getCurrentTopbarRole());
 }
 
+function schoolChatEnabledByDefault(roleName = "") {
+  const role = String(roleName || "").trim().toLowerCase().replace(/\s+/g, " ");
+  if (role === "assistant manager" || role === "front office") return true;
+  return isProtectedRoleName(roleName) || /admin|administrator|principal/i.test(role);
+}
+
+function defaultSchoolChatPermission(roleName = "") {
+  const on = schoolChatEnabledByDefault(roleName);
+  return {view: on, add: on, edit: false, delete: false, print: false};
+}
+
 function canCurrentRoleAccessView(viewName = "") {
-  if (!viewName || viewName === "dashboard" || isCurrentRoleAdmin()) return true;
+  if (!viewName || viewName === "dashboard") return true;
+  if (viewName === "schoolChat") {
+    const permissions = normalizeRolePermission(getCurrentTopbarRole());
+    return permissions?.schoolChat?.view === true;
+  }
+  if (isCurrentRoleAdmin()) return true;
   const permissions = normalizeRolePermission(getCurrentTopbarRole());
   return permissions?.[viewName]?.view !== false;
 }
 
 function canCurrentRoleAccessModule(moduleId = "", action = "view") {
-  if (!moduleId || isCurrentRoleAdmin()) return true;
+  if (!moduleId) return true;
+  if (moduleId === "schoolChat") {
+    const permissions = normalizeRolePermission(getCurrentTopbarRole());
+    return permissions?.schoolChat?.[action] === true;
+  }
+  if (isCurrentRoleAdmin()) return true;
   const permissions = normalizeRolePermission(getCurrentTopbarRole());
   return permissions?.[moduleId]?.[action] === true;
 }
@@ -6613,21 +6633,11 @@ function renderSchoolChat() {
   const thread = document.getElementById("schoolChatThread");
   const form = document.getElementById("schoolChatForm");
   if (!list || !head || !thread || !form) return;
-  const shell = document.querySelector("#schoolChat .school-chat-shell");
-  const narrow = window.matchMedia("(max-width: 800px)").matches;
   const chats = schoolChats.slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-  const knownAdmission = chats.some(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission);
-  if (!knownAdmission && !narrow) {
+  if (!chats.some(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission)) {
     schoolChatAdmission = String(chats[0]?.studentAdmissionNo || "").trim();
   }
-  const showThread = !narrow || !schoolChatAtList;
-  const selected = showThread
-    ? chats.find(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission) || null
-    : null;
-  if (shell) {
-    shell.classList.toggle("list-mode", narrow && !showThread);
-    shell.classList.toggle("thread-mode", narrow && showThread && Boolean(selected));
-  }
+  const selected = chats.find(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission) || null;
   list.innerHTML = chats.length ? chats.map(item => {
     const admission = String(item.studentAdmissionNo || "").trim();
     const messages = Array.isArray(item.messages) ? item.messages : [];
@@ -6649,7 +6659,7 @@ function renderSchoolChat() {
     return;
   }
   form.hidden = false;
-  head.innerHTML = `<button class="school-chat-back" type="button" data-school-chat-thread-back>Back</button><div><strong>${escapeHtml(selected.studentName || "Student")}</strong><span>Admission ${escapeHtml(selected.studentAdmissionNo || "-")}${selected.className ? ` · ${escapeHtml(selected.className)}` : ""}</span></div>`;
+  head.innerHTML = `<div><strong>${escapeHtml(selected.studentName || "Student")}</strong><span>Admission ${escapeHtml(selected.studentAdmissionNo || "-")}${selected.className ? ` · ${escapeHtml(selected.className)}` : ""}</span></div>`;
   const messages = Array.isArray(selected.messages) ? selected.messages : [];
   const previousCount = Number(thread.dataset.count || 0);
   thread.innerHTML = messages.map(message => {
@@ -8676,8 +8686,13 @@ function renderHrSetup() {
 
 function getDefaultRolePermission(roleName = "") {
   const isAdmin = isProtectedRoleName(roleName) || /admin|administrator|principal/i.test(roleName);
+  const chat = defaultSchoolChatPermission(roleName);
   return ACCESS_PERMISSION_MODULES.reduce((permissions, moduleId) => {
     permissions[moduleId] = ACCESS_ACTIONS.reduce((actions, action) => {
+      if (moduleId === "schoolChat") {
+        actions[action] = Boolean(chat[action]);
+        return actions;
+      }
       actions[action] = isAdmin || action === "view";
       return actions;
     }, {});
@@ -8690,7 +8705,9 @@ function ensureProtectedRoles() {
     if (!roles.some(role => String(role.name || "").trim().toLowerCase() === name.toLowerCase())) {
       roles.push({name, type: "System", description: "Protected full access role"});
     }
+    const savedChat = rolePermissions[name]?.schoolChat;
     rolePermissions[name] = getDefaultRolePermission(name);
+    rolePermissions[name].schoolChat = savedChat?.chosen ? savedChat : {...defaultSchoolChatPermission(name)};
   });
 }
 
@@ -8698,7 +8715,9 @@ function normalizeRolePermission(roleName = "") {
   const cleanRole = String(roleName || "").trim();
   if (!cleanRole) return {};
   if (isProtectedRoleName(cleanRole)) {
+    const savedChat = rolePermissions[cleanRole]?.schoolChat;
     rolePermissions[cleanRole] = getDefaultRolePermission(cleanRole);
+    rolePermissions[cleanRole].schoolChat = savedChat?.chosen ? savedChat : {...defaultSchoolChatPermission(cleanRole)};
     return rolePermissions[cleanRole];
   }
   if (!rolePermissions[cleanRole]) rolePermissions[cleanRole] = getDefaultRolePermission(cleanRole);
@@ -8706,10 +8725,6 @@ function normalizeRolePermission(roleName = "") {
     const isNewModule = !rolePermissions[cleanRole][moduleId];
     if (isNewModule) rolePermissions[cleanRole][moduleId] = {};
     ACCESS_ACTIONS.forEach(action => {
-      if (moduleId === "schoolChat" && /front\s*office/i.test(cleanRole)) {
-        rolePermissions[cleanRole][moduleId][action] = action === "view" || action === "add";
-        return;
-      }
       if (isNewModule && (moduleId === "dayBoarders" || moduleId === "roboticsStudents" || moduleId === "tuitionFeeStudents" || moduleId === "transportFeeStudents") && action === "view") {
         rolePermissions[cleanRole][moduleId][action] = true;
         return;
@@ -8717,6 +8732,15 @@ function normalizeRolePermission(roleName = "") {
       rolePermissions[cleanRole][moduleId][action] = Boolean(rolePermissions[cleanRole][moduleId][action]);
     });
   });
+  const currentChat = rolePermissions[cleanRole].schoolChat || {};
+  if (currentChat.chosen) {
+    ACCESS_ACTIONS.forEach(action => {
+      currentChat[action] = Boolean(currentChat[action]);
+    });
+    rolePermissions[cleanRole].schoolChat = currentChat;
+  } else {
+    rolePermissions[cleanRole].schoolChat = {...defaultSchoolChatPermission(cleanRole)};
+  }
   return rolePermissions[cleanRole];
 }
 
@@ -8775,7 +8799,7 @@ function renderPermissionRows(roleName = "") {
           ${ACCESS_ACTIONS.map(action => `
             <td>
               <label class="permission-check" title="${action} ${titleMap[moduleId] || moduleId}">
-                <input type="checkbox" name="${moduleId}.${action}" data-permission-module="${escapeHtml(moduleId)}" data-permission-action="${escapeHtml(action)}" data-permission-group="${escapeHtml(groupName)}" ${modulePermissions[action] ? "checked" : ""} ${protectedRole ? "disabled" : ""} />
+                <input type="checkbox" name="${moduleId}.${action}" data-permission-module="${escapeHtml(moduleId)}" data-permission-action="${escapeHtml(action)}" data-permission-group="${escapeHtml(groupName)}" ${modulePermissions[action] ? "checked" : ""} ${protectedRole && moduleId !== "schoolChat" ? "disabled" : ""} />
               </label>
             </td>
           `).join("")}
@@ -8805,7 +8829,7 @@ function renderPermissionRows(roleName = "") {
     allTick.disabled = protectedRole;
     updateAccessPermissionAllTickState();
   }
-  if (saveButton) saveButton.disabled = protectedRole;
+  if (saveButton) saveButton.disabled = false;
 }
 
 function updateAccessPermissionAllTickState() {
@@ -8839,7 +8863,21 @@ function persistRolePermissionLocally() {
 
 function syncPermissionInputsToRole(roleName = document.getElementById("accessPermissionRole")?.value || "") {
   const cleanRole = String(roleName || "").trim();
-  if (!cleanRole || isProtectedRoleName(cleanRole)) return;
+  if (!cleanRole) return;
+  if (isProtectedRoleName(cleanRole)) {
+    const chat = {...(rolePermissions[cleanRole]?.schoolChat || defaultSchoolChatPermission(cleanRole))};
+    document.querySelectorAll("#accessPermissionRows input[data-permission-module='schoolChat']").forEach(input => {
+      const action = input.dataset.permissionAction;
+      if (!action) return;
+      chat[action] = Boolean(input.checked);
+    });
+    chat.chosen = true;
+    if (!rolePermissions[cleanRole]) rolePermissions[cleanRole] = getDefaultRolePermission(cleanRole);
+    rolePermissions[cleanRole].schoolChat = chat;
+    persistRolePermissionLocally();
+    updateRoleBasedNavigation();
+    return;
+  }
   const permissions = normalizeRolePermission(cleanRole);
   document.querySelectorAll("#accessPermissionRows input[data-permission-module]").forEach(input => {
     const moduleId = input.dataset.permissionModule;
@@ -8848,8 +8886,10 @@ function syncPermissionInputsToRole(roleName = document.getElementById("accessPe
     if (!permissions[moduleId]) permissions[moduleId] = {};
     permissions[moduleId][action] = Boolean(input.checked);
   });
+  if (permissions.schoolChat) permissions.schoolChat.chosen = true;
   rolePermissions[cleanRole] = permissions;
   persistRolePermissionLocally();
+  updateRoleBasedNavigation();
 }
 
 function renderUserAccessRows() {
@@ -17168,30 +17208,16 @@ admissionEnquiryForm?.addEventListener("submit", event => {
 });
 
 document.getElementById("schoolChat")?.addEventListener("click", event => {
-  if (event.target.closest("[data-school-chat-page-back]")) {
-    openPreviousViewFromHistory();
-    return;
-  }
-  if (event.target.closest("[data-school-chat-thread-back]")) {
-    if (window.matchMedia("(max-width: 800px)").matches) {
-      schoolChatAtList = true;
-      renderSchoolChat();
-      return;
-    }
-    openPreviousViewFromHistory();
-    return;
-  }
   const row = event.target.closest("[data-school-chat]");
   if (!row) return;
   schoolChatAdmission = row.dataset.schoolChat || "";
-  schoolChatAtList = false;
   renderSchoolChat();
 });
 
 document.getElementById("schoolChatForm")?.addEventListener("submit", event => {
   event.preventDefault();
-  if (!isCurrentRoleAdmin() && !canCurrentRoleAccessModule("schoolChat", "add")) {
-    showToast("Only Admin and Front Office can reply.");
+  if (!canCurrentRoleAccessModule("schoolChat", "add")) {
+    showToast("School Chat reply is turned off for this role.");
     return;
   }
   const box = event.target.elements.message;
@@ -18358,15 +18384,23 @@ if (accessPermissionForm) {
       return;
     }
     if (isProtectedRoleName(roleName)) {
+      const chat = {};
+      ACCESS_ACTIONS.forEach(action => {
+        chat[action] = Boolean(accessPermissionForm.querySelector(`[name="schoolChat.${action}"]`)?.checked);
+      });
+      chat.chosen = true;
       rolePermissions[roleName] = getDefaultRolePermission(roleName);
+      rolePermissions[roleName].schoolChat = chat;
       rolePermissionAudit[roleName] = {
         updatedAt: new Date().toISOString(),
         updatedBy: getCurrentTopbarRole(),
-        locked: true
+        locked: true,
+        schoolChat: chat
       };
       saveAppState();
       renderPermissionRows(roleName);
-      showToast("Master Admin/Admin permissions are locked with full access.");
+      updateRoleBasedNavigation();
+      showToast("School Chat permission saved. Other Admin permissions stay full.");
       return;
     }
     const permissions = {};
@@ -18376,6 +18410,7 @@ if (accessPermissionForm) {
         permissions[moduleId][action] = Boolean(accessPermissionForm.querySelector(`[name="${moduleId}.${action}"]`)?.checked);
       });
     });
+    if (permissions.schoolChat) permissions.schoolChat.chosen = true;
     rolePermissions[roleName] = permissions;
     rolePermissionAudit[roleName] = {
       updatedAt: new Date().toISOString(),
@@ -18384,6 +18419,7 @@ if (accessPermissionForm) {
     };
     saveAppState();
     renderPermissionRows(roleName);
+    updateRoleBasedNavigation();
     showToast(`${roleName} permissions saved.`);
   });
 }
