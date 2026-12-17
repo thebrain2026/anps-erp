@@ -862,6 +862,112 @@ def send_individual_fee_reminder_push(payload):
     return result
 
 
+def school_chat_push_candidates(state, admission_no):
+    wanted = normalize_admission_no(admission_no)
+    candidates = {wanted, str(admission_no or "").strip().lower()} - {""}
+    for student in state.get("students") or []:
+        if not isinstance(student, dict):
+            continue
+        if normalize_admission_no(student.get("admissionNo") or student.get("id") or "") != wanted:
+            continue
+        candidates.update(str(item or "").strip().lower() for item in student_login_candidates(student))
+        break
+    for account in state.get("studentUserAccounts") or []:
+        if not isinstance(account, dict):
+            continue
+        if normalize_admission_no(account.get("admissionNo") or "") != wanted:
+            continue
+        login = str(account.get("loginId") or account.get("id") or "").strip().lower()
+        if login:
+            candidates.add(login)
+            candidates.add(normalize_admission_no(login))
+    return {item for item in candidates if item}
+
+
+def send_school_chat_push(payload):
+    message = payload.get("message") if isinstance(payload.get("message"), dict) else payload
+    message = message if isinstance(message, dict) else {}
+    admission_no = str(message.get("studentAdmissionNo") or message.get("admissionNo") or "").strip()
+    if not admission_no:
+        return {"ok": False, "configured": fcm_is_configured(), "sent": 0, "error": "Student admission number is required."}
+    state = read_state() or {}
+    candidates = school_chat_push_candidates(state, admission_no)
+    matched_records = []
+    tokens = []
+    for item in state.get("mobilePushTokens") or []:
+        if not isinstance(item, dict) or not item.get("token"):
+            continue
+        if str(item.get("enabled", "true")).lower() in {"false", "0", "no", "disabled"}:
+            continue
+        role = str(item.get("role") or "").strip().lower()
+        if role and role != "student":
+            continue
+        user_id = str(item.get("userId") or "").strip().lower()
+        user_norm = normalize_admission_no(user_id)
+        if user_id in candidates or user_norm in candidates:
+            tokens.append(item.get("token"))
+            matched_records.append(item)
+    unique_tokens = list(dict.fromkeys(tokens))
+    result = send_fcm_notifications(
+        unique_tokens,
+        "School Chat",
+        shorten_push_body(message.get("text"), "You have a new message from school."),
+        {
+            "type": "school_chat",
+            "admissionNo": admission_no,
+            "openView": "schoolChat",
+        },
+    )
+    result["targetDeviceCount"] = len(unique_tokens)
+    result["matchedUserCount"] = len(matched_records)
+    result["admissionNo"] = admission_no
+    return result
+
+
+def new_school_chat_replies(previous_chats, next_chats):
+    seen = set()
+    for chat in previous_chats or []:
+        if not isinstance(chat, dict):
+            continue
+        for message in chat.get("messages") or []:
+            if isinstance(message, dict) and message.get("id"):
+                seen.add(str(message.get("id")))
+    replies = []
+    for chat in next_chats or []:
+        if not isinstance(chat, dict):
+            continue
+        admission_no = str(chat.get("studentAdmissionNo") or chat.get("studentId") or "").strip()
+        for message in chat.get("messages") or []:
+            if not isinstance(message, dict):
+                continue
+            if str(message.get("from") or "").strip().lower() != "school":
+                continue
+            message_id = str(message.get("id") or "")
+            if not message_id or message_id in seen:
+                continue
+            replies.append({
+                "studentAdmissionNo": admission_no,
+                "text": message.get("text") or "",
+                "id": message_id,
+            })
+    return replies
+
+
+def notify_new_school_chat_replies(previous_chats, next_chats):
+    replies = new_school_chat_replies(previous_chats, next_chats)
+    if not replies:
+        return
+    reply = replies[-1]
+
+    def _send():
+        try:
+            send_school_chat_push(reply)
+        except Exception:
+            pass
+
+    threading.Thread(target=_send, daemon=True).start()
+
+
 def send_teacher_advisory_push(payload):
     advisory = payload.get("advisory") if isinstance(payload.get("advisory"), dict) else payload
     state = read_state() or {}
@@ -6968,9 +7074,14 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
                     "updated_at": current_record.get("updated_at"),
                     "state": state,
                 }, status=409)
+            previous_chats = []
+            if current_record and isinstance(current_record.get("state"), dict):
+                previous_chats = current_record["state"].get("schoolChats") or []
             if current_record and current_record.get("state"):
                 state = merge_state_without_losing_receipts(current_record.get("state") or {}, state)
             updated_at = write_state(state)
+            if current_record:
+                notify_new_school_chat_replies(previous_chats, state.get("schoolChats") or [])
             self.json_response({"ok": True, "updated_at": updated_at, "state": state})
         except Exception as exc:
             self.json_response({"ok": False, "error": str(exc)}, status=400)
