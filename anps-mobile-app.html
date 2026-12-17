@@ -2400,7 +2400,7 @@
   </div>
 
   <script>
-    const ANPS_MOBILE_BUILD = "v=20261214-fast-open";
+    const ANPS_MOBILE_BUILD = "v=20261217-homework-class";
     const isLocalPreview = window.location.protocol === "file:"
       || window.location.hostname === "127.0.0.1"
       || window.location.hostname === "localhost";
@@ -3254,6 +3254,16 @@
       });
     }
 
+    function homeworkIsForStudentClass(itemClass, studentClass) {
+      const homeworkClass = normalizeText(itemClass).toLowerCase();
+      const ownClass = normalizeText(studentClass).toLowerCase();
+      if (!homeworkClass || !ownClass) return false;
+      if (homeworkClass === ownClass) return true;
+      // "Class VII Amber" belongs to "Class VII", but not to "Class V" or "Class VI".
+      return ownClass.startsWith(`${homeworkClass} `) || ownClass.startsWith(`${homeworkClass}-`)
+        || homeworkClass.startsWith(`${ownClass} `) || homeworkClass.startsWith(`${ownClass}-`);
+    }
+
     function buildStudentWorkspace(erpState = {}, userId = "") {
       const student = findStudentByLogin(erpState, userId);
       const className = getClassName(student);
@@ -3283,7 +3293,7 @@
           .filter(item => normalizeAdmission(item.studentAdmissionNo || item.studentId) === normalizeAdmission(student.admissionNo)),
         timetable: timetableForStudent(erpState, student),
         syllabus: (erpState.syllabusEntries || []).filter(item => !item.className || className.includes(item.className)),
-        homework: (erpState.homework || []).filter(item => !item.className || className.includes(item.className)),
+        homework: (erpState.homework || []).filter(item => homeworkIsForStudentClass(item.className || item.class, className)),
         homeworkDoubts: (erpState.homeworkDoubts || []).filter(item =>
           normalizeAdmission(item.studentAdmissionNo || item.studentId) === normalizeAdmission(student.admissionNo)
         ),
