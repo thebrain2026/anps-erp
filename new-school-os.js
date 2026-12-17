@@ -19,6 +19,7 @@ const homework = [];
 const homeworkDoubts = [];
 const schoolChats = [];
 let schoolChatAdmission = "";
+let schoolChatAtList = true;
 const deletedHomeworkIds = {};
 const admissionEnquiries = [];
 const complaintRecords = [];
@@ -6612,11 +6613,21 @@ function renderSchoolChat() {
   const thread = document.getElementById("schoolChatThread");
   const form = document.getElementById("schoolChatForm");
   if (!list || !head || !thread || !form) return;
+  const shell = document.querySelector("#schoolChat .school-chat-shell");
+  const narrow = window.matchMedia("(max-width: 800px)").matches;
   const chats = schoolChats.slice().sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-  if (!chats.some(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission)) {
+  const knownAdmission = chats.some(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission);
+  if (!knownAdmission && !narrow) {
     schoolChatAdmission = String(chats[0]?.studentAdmissionNo || "").trim();
   }
-  const selected = chats.find(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission) || null;
+  const showThread = !narrow || !schoolChatAtList;
+  const selected = showThread
+    ? chats.find(item => String(item.studentAdmissionNo || "").trim() === schoolChatAdmission) || null
+    : null;
+  if (shell) {
+    shell.classList.toggle("list-mode", narrow && !showThread);
+    shell.classList.toggle("thread-mode", narrow && showThread && Boolean(selected));
+  }
   list.innerHTML = chats.length ? chats.map(item => {
     const admission = String(item.studentAdmissionNo || "").trim();
     const messages = Array.isArray(item.messages) ? item.messages : [];
@@ -6638,7 +6649,7 @@ function renderSchoolChat() {
     return;
   }
   form.hidden = false;
-  head.innerHTML = `<div><strong>${escapeHtml(selected.studentName || "Student")}</strong><span>Admission ${escapeHtml(selected.studentAdmissionNo || "-")}${selected.className ? ` · ${escapeHtml(selected.className)}` : ""}</span></div>`;
+  head.innerHTML = `<button class="school-chat-back" type="button" data-school-chat-thread-back>Back</button><div><strong>${escapeHtml(selected.studentName || "Student")}</strong><span>Admission ${escapeHtml(selected.studentAdmissionNo || "-")}${selected.className ? ` · ${escapeHtml(selected.className)}` : ""}</span></div>`;
   const messages = Array.isArray(selected.messages) ? selected.messages : [];
   const previousCount = Number(thread.dataset.count || 0);
   thread.innerHTML = messages.map(message => {
@@ -17157,9 +17168,23 @@ admissionEnquiryForm?.addEventListener("submit", event => {
 });
 
 document.getElementById("schoolChat")?.addEventListener("click", event => {
+  if (event.target.closest("[data-school-chat-page-back]")) {
+    openPreviousViewFromHistory();
+    return;
+  }
+  if (event.target.closest("[data-school-chat-thread-back]")) {
+    if (window.matchMedia("(max-width: 800px)").matches) {
+      schoolChatAtList = true;
+      renderSchoolChat();
+      return;
+    }
+    openPreviousViewFromHistory();
+    return;
+  }
   const row = event.target.closest("[data-school-chat]");
   if (!row) return;
   schoolChatAdmission = row.dataset.schoolChat || "";
+  schoolChatAtList = false;
   renderSchoolChat();
 });
 

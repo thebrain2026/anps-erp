@@ -4647,6 +4647,13 @@ _MOBILE_ENTRY_ROLES = {
 }
 
 
+def _request_user_is_student(handler):
+    token = str(handler.headers.get("Authorization", "")).replace("Bearer ", "", 1).strip()
+    user = get_session_user(token) or {}
+    role = str(user.get("role_name") or user.get("role") or "").strip().lower()
+    return role == "student"
+
+
 def _mobile_actor_role(user):
     role = str((user or {}).get("role_name") or (user or {}).get("role") or "").strip().lower()
     if role == "student":
@@ -6809,6 +6816,9 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
         if path == "/api/state":
             if not self.authorized():
                 return
+            if _request_user_is_student(self):
+                self.json_response({"ok": False, "error": "Students can open only their own chat."}, status=403)
+                return
             record = read_state_record()
             return self.json_response({
                 "state": record["state"] if record else None,
@@ -6935,6 +6945,9 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
         path = urlparse(self.path).path
         if path != "/api/state":
             self.send_error(404)
+            return
+        if _request_user_is_student(self):
+            self.json_response({"ok": False, "error": "Students can open only their own chat."}, status=403)
             return
         length = int(self.headers.get("Content-Length") or "0")
         if length > MAX_BODY:
