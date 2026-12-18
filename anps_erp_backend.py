@@ -3454,6 +3454,29 @@ def serialized_state_io(function):
 
 
 @serialized_state_io
+def read_school_chats_feed(since=""):
+    """Return School Chat threads only when the saved state has changed."""
+    since = str(since or "").strip()
+    with connect() as conn:
+        row = conn.execute("SELECT updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+        if not row:
+            return {"ok": True, "changed": False, "updated_at": "", "schoolChats": []}
+        updated_at = str(row["updated_at"] or "")
+        if since and since == updated_at:
+            return {"ok": True, "changed": False, "updated_at": updated_at}
+        value_row = conn.execute("SELECT value FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
+    state = {}
+    if value_row and value_row["value"]:
+        try:
+            parsed = json.loads(value_row["value"])
+            if isinstance(parsed, dict):
+                state = parsed
+        except Exception:
+            state = {}
+    chats = state.get("schoolChats") if isinstance(state.get("schoolChats"), list) else []
+    return {"ok": True, "changed": True, "updated_at": updated_at, "schoolChats": chats}
+
+
 def read_state_record():
     with connect() as conn:
         row = conn.execute("SELECT value, updated_at FROM app_state WHERE key = ?", (STATE_KEY,)).fetchone()
@@ -6919,6 +6942,14 @@ class SchoolERPHandler(SimpleHTTPRequestHandler):
                 "updated_at": record.get("updated_at") if record else None,
                 "state": mobile_workspace_state(record.get("state") if record else {}, user),
             }, compress=True)
+        if path == "/api/school-chats":
+            if not self.authorized():
+                return
+            if _request_user_is_student(self):
+                self.json_response({"ok": False, "error": "Students can open only their own chat."}, status=403)
+                return
+            since = str((parse_qs(parsed.query).get("since") or [""])[-1] or "")
+            return self.json_response(read_school_chats_feed(since))
         if path == "/api/state":
             if not self.authorized():
                 return

@@ -19,6 +19,9 @@ const homework = [];
 const homeworkDoubts = [];
 const schoolChats = [];
 let schoolChatAdmission = "";
+let schoolChatLiveTimer = null;
+let schoolChatLiveInFlight = false;
+let schoolChatLiveUpdatedAt = "";
 const deletedHomeworkIds = {};
 const admissionEnquiries = [];
 const complaintRecords = [];
@@ -2728,6 +2731,7 @@ function setView(viewName, options = {}) {
   }
   views.forEach(view => view.classList.toggle("active", view.id === viewName));
   navButtons.forEach(button => button.classList.toggle("active", button.dataset.view === viewName));
+  syncSchoolChatLiveTimer(viewName);
   pageTitle.textContent = titleMap[viewName] || "Dashboard";
   if (currentView !== viewName && !options.preserveScroll) {
     window.scrollTo({top: 0, left: 0, behavior: "auto"});
@@ -6619,6 +6623,48 @@ function renderModules() {
       <span class="status-pill ${item.tone}">${escapeHtml(item.badge)}</span>
     </article>
   `).join("") || `<article><div><strong>No module activity</strong><small>Operational records will appear after entry.</small></div><span class="status-pill stable">Empty</span></article>`;
+}
+
+function schoolChatLiveSignature(list = []) {
+  return (list || []).map(item => {
+    const admission = String(item?.studentAdmissionNo || item?.studentId || "").trim();
+    const messages = Array.isArray(item?.messages) ? item.messages : [];
+    return `${admission}:${messages.map(message => String(message?.id || "")).join(",")}`;
+  }).join("|");
+}
+
+async function pullOpenSchoolChat() {
+  if (document.querySelector(".view.active")?.id !== "schoolChat") return;
+  if (schoolChatLiveInFlight || document.hidden || !backendSyncReady) return;
+  schoolChatLiveInFlight = true;
+  try {
+    const since = encodeURIComponent(schoolChatLiveUpdatedAt || "");
+    const response = await backendFetch(`/api/school-chats?since=${since}&v=${Date.now()}`, {
+      cache: "no-store",
+      headers: backendHeaders()
+    });
+    if (!response.ok) return;
+    const payload = await response.json().catch(() => ({}));
+    if (payload?.updated_at) schoolChatLiveUpdatedAt = String(payload.updated_at);
+    if (payload?.changed === false) return;
+    const incoming = Array.isArray(payload?.schoolChats) ? payload.schoolChats : [];
+    const merged = mergeSchoolChats(incoming, schoolChats);
+    if (schoolChatLiveSignature(merged) === schoolChatLiveSignature(schoolChats)) return;
+    schoolChats.splice(0, schoolChats.length, ...merged);
+    if (document.querySelector(".view.active")?.id === "schoolChat") renderSchoolChat();
+  } catch (error) {
+    console.warn("School Chat live update skipped.", error);
+  } finally {
+    schoolChatLiveInFlight = false;
+  }
+}
+
+function syncSchoolChatLiveTimer(viewName = "") {
+  clearInterval(schoolChatLiveTimer);
+  schoolChatLiveTimer = null;
+  if (viewName !== "schoolChat") return;
+  pullOpenSchoolChat();
+  schoolChatLiveTimer = setInterval(() => pullOpenSchoolChat(), 1500);
 }
 
 function schoolChatStamp(value) {
